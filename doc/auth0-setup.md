@@ -8,7 +8,7 @@ The token checks themselves are in [contract.md](contract.md#auth0-resource-serv
 
 | Thing | Value | Goes into |
 |---|---|---|
-| Tenant and environment | for example `Partner`, `Dev` (issuer `https://partner.dev.entur.org/`) | `Config.Tenant`, `Config.Env` |
+| Tenant and environment | for example `Partner`, `Dev` | `Config.Tenant`, `Config.Env` |
 | API identifier | your server's canonical URL, for example `https://mcp.dev.example.org/partner` | `Config.Resource` |
 | Permission | for example `mcp:read` | `Config.RequiredScopes` |
 | Client ID | returned when the application is created | `Config.ClientIDs` |
@@ -19,7 +19,7 @@ Request one API and one application **per environment**. The same identifier and
 
 | Setting | Value | Why |
 |---|---|---|
-| Identifier | Exactly `Config.Resource`: `https`, lowercase host, no trailing slash, no query | It becomes the token's `aud`. `enturauth` compares it exactly and refuses a trailing slash. A shared audience such as `https://api.entur.io` is refused by `New`. |
+| Identifier | Exactly `Config.Resource`: `https`, lowercase host, no trailing slash, no query | It becomes the token's `aud`. `enturauth` compares it exactly and refuses a trailing slash. A shared Entur API audience is refused by `New`. |
 | Signing algorithm | RS256 | `alg` must be `RS256`. |
 | JSON Web Token profile | **RFC 9068** | Gives `typ: at+jwt` and a `client_id` claim. The Auth0 profile (`typ: JWT`, `azp`) is refused. |
 | Token expiration | 3600 s or less | A token living longer than one hour is refused. |
