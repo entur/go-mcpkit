@@ -59,34 +59,17 @@ This was not run against GitHub from this repository; confirm that the first rel
 - records that version in `.release-please-manifest.json`;
 - came from a merged `release-please--branches--main` pull request by an allowed author.
 
-The allowed authors are `ALLOWED_RELEASE_AUTHORS` at the top of the script; add the release App's bot login there when one is introduced. `.github/scripts/tag-audit_test.sh` tests the script against a fake `gh`. A failed audit opens an issue. The audit detects stray tags after they are created; it does not prevent their publication or consumption.
+The allowed authors are `ALLOWED_RELEASE_AUTHORS` at the top of the script. `.github/scripts/tag-audit_test.sh` tests the script against a fake `gh`. A failed audit opens an issue. The audit detects stray tags after they are created; it does not prevent their publication or consumption.
 
-## Repository settings checklist (repository admin, before the first release)
+## Repository settings
 
-- [ ] **Ruleset `main`:**
-  - pull request required, 1 approval, code-owner review, dismiss stale approvals, approval of the latest push, conversation resolution;
-  - squash merge only, linear history, signed commits;
-  - required checks: the CI jobs above, `CodeQL (go)`, `CodeQL (actions)`, and the code-scanning results gate;
-  - block force pushes and deletion; no bypass actors.
-- [ ] **Ruleset `v*` tags:** restrict updates and deletions, block force pushes. Restricting tag creation needs a release GitHub App as the only bypass actor, because `GITHUB_TOKEN` cannot be one. Until then the tag audit detects stray tags.
-- [ ] **Immutable releases** enabled before the first release (they apply only to later releases).
-- [ ] **Actions settings:**
-  - read-only default token;
-  - "Allow GitHub Actions to create and approve pull requests" on (release-please);
-  - fork pull request workflows require approval;
-  - require full-length SHA pins once a test pull request shows that the shared code-scan workflow's `$/` references pass.
-- [ ] **Security features:** private vulnerability reporting, Dependabot alerts and security updates, secret scanning and push protection.
-- [ ] **Merging:** squash merge only; delete head branches on merge. The owning team (see `CODEOWNERS`) has admin access.
+The repository is configured to this policy. Its current state is tracked by the owning team, not in this file.
+
+- **`main`:** pull requests with code-owner review and approval of the latest push, squash merge, linear history, signed commits, the CI and code-scanning checks above as required checks, no force pushes or deletion.
+- **`v*` tags:** no updates, deletions or force pushes; immutable releases.
+- **Actions:** read-only default token, approval for fork pull request workflows, actions pinned to full-length SHAs.
+- **Security features:** private vulnerability reporting, Dependabot alerts and security updates, secret scanning and push protection.
 
 ## Working with an SSH remote
 
 Signed commits and the `main` ruleset apply to pushes over SSH as well. If `origin` is an SSH remote (`git@github.com:entur/go-mcpkit.git`), the `gh` CLI still talks to the API over HTTPS with its own token, and `go get github.com/entur/go-mcpkit` needs no credentials because the module is public. Do not rewrite an SSH remote to HTTPS to work around a failed push; check the signing key and the ruleset instead.
-
-## Organisation-admin follow-ups
-
-- **Release App.** Install a repository-scoped release GitHub App. Then:
-  - switch release-please to its token, which removes the manual "approve workflows" step;
-  - add the App as the only bypass actor of a "restrict creations" rule on `v*` tags;
-  - add its bot login to `ALLOWED_RELEASE_AUTHORS`;
-  - turn off "Allow GitHub Actions to create and approve pull requests".
-- **Organisation policies**, if repository-level settings are locked: the immutable-releases policy and the SHA-pinning policy.
