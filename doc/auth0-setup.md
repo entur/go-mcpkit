@@ -8,8 +8,8 @@ The token checks themselves are in [contract.md](contract.md#auth0-resource-serv
 
 | Thing | Value | Goes into |
 |---|---|---|
-| Tenant and environment | for example `Partner`, `Dev` | `Config.Tenant`, `Config.Env` |
-| API identifier | your server's canonical URL, for example `https://mcp.dev.example.org/partner` | `Config.Resource` |
+| Tenant and environment | the `enturauth` constants for your tenant and environment | `Config.Tenant`, `Config.Env` |
+| API identifier | your server's canonical URL, for example `https://mcp.dev.example.org/my-server` | `Config.Resource` |
 | Permission | for example `mcp:read` | `Config.RequiredScopes` |
 | Client ID | returned when the application is created | `Config.ClientIDs` |
 
@@ -19,7 +19,7 @@ Request one API and one application **per environment**. The same identifier and
 
 | Setting | Value | Why |
 |---|---|---|
-| Identifier | Exactly `Config.Resource`: `https`, lowercase host, no trailing slash, no query | It becomes the token's `aud`. `enturauth` compares it exactly and refuses a trailing slash. A shared Entur API audience is refused by `New`. |
+| Identifier | Exactly `Config.Resource`: `https`, lowercase host, no trailing slash, no query | It becomes the token's `aud`. `enturauth` compares it exactly and refuses a trailing slash. A shared API audience is refused by `New`. |
 | Signing algorithm | RS256 | `alg` must be `RS256`. |
 | JSON Web Token profile | **RFC 9068** | Gives `typ: at+jwt` and a `client_id` claim. The Auth0 profile (`typ: JWT`, `azp`) is refused. |
 | Token expiration | 3600 s or less | A token living longer than one hour is refused. |
@@ -28,11 +28,11 @@ Request one API and one application **per environment**. The same identifier and
 | User access | Only through a client grant to your application, not to every application | Keeps other applications on the tenant from minting tokens for your server. |
 | RBAC | Off, unless your server reads roles | `enturauth` checks scopes only. |
 
-The tenant must also put the integer claim `https://entur.io/organisationID` (at least 1) in the access token. Entur's partner tenant does this for every login; check it with a real login (below), because a token without it is refused for everyone.
+The tenant must also add the organisation claim that `enturauth` requires (see [contract.md](contract.md#auth0-resource-server)). Check it with a real login (below), because a token without it is refused for everyone.
 
 ### An optional probe API
 
-To check that a host keeps tokens apart for two servers on the same host name, ask for a second API on the same domain (for example `https://mcp.dev.example.org/probe`) with the same settings and a grant to the same application. A host that sends the `/partner` token to `/probe` will be refused there.
+To check that a host keeps tokens apart for two servers on the same host name, ask for a second API on the same domain (for example `https://mcp.dev.example.org/probe`) with the same settings and a grant to the same application. A host that sends the `/my-server` token to `/probe` will be refused there.
 
 ## The application
 
@@ -42,7 +42,7 @@ To check that a host keeps tokens apart for two servers on the same host name, a
 | Token endpoint authentication | None (public client, no secret) | Hosts cannot keep a secret. They use authorization code with PKCE S256. |
 | Grant types | Authorization Code, Refresh Token | Login and silent renewal. |
 | Refresh token rotation | On | Each refresh returns a new refresh token and retires the old one. Do not shorten lifetimes to test it. |
-| Connections | The identity providers your users actually sign in with | A partner server needs partner logins, not only employee single sign-on. |
+| Connections | The identity providers your users actually sign in with | A server for external users needs their logins, not only employee single sign-on. |
 | Allowed callback URLs | See below | Auth0 matches them exactly, trailing slash included. |
 
 Dynamic client registration stays off, and Client ID Metadata Documents (CIMD) are not yet a production feature in Auth0, so every host uses the pre-registered client ID. Do not add an OAuth proxy to work around that: `enturauth` is a resource server only.
@@ -66,7 +66,7 @@ Replace `<client-id>` and the URL with your own values.
 
 ```sh
 claude mcp add --transport http --client-id <client-id> \
-  --callback-port 33418 my-server https://mcp.dev.example.org/partner
+  --callback-port 33418 my-server https://mcp.dev.example.org/my-server
 ```
 
 Then run `/mcp` and choose authenticate.
@@ -74,7 +74,7 @@ Then run `/mcp` and choose authenticate.
 **Codex CLI**
 
 ```sh
-codex mcp add my-server --url https://mcp.dev.example.org/partner \
+codex mcp add my-server --url https://mcp.dev.example.org/my-server \
   --oauth-client-id <client-id>
 ```
 
