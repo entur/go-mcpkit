@@ -47,7 +47,7 @@ func ValidateResults(report func(tool string, err error)) (restore func()) {
 // one serialized structured result. Numbers stay exact: a schema number that
 // a float64 cannot hold is an error, since the validator keeps schema numbers
 // as float64; a result integer is validated as int64 or uint64, and any other
-// result number only when a float64 holds it exactly.
+// result number only when it round-trips through a float64 unchanged.
 func ResultCheck(published any) (func(structured []byte) error, error) {
 	raw, err := json.Marshal(published)
 	if err != nil {
@@ -74,8 +74,8 @@ func ResultCheck(published any) (func(structured []byte) error, error) {
 }
 
 // decodeExact decodes one JSON value with every number exact: an integer as
-// int64 or uint64 unless floatOnly, any other number as a float64 that holds
-// it exactly. A number neither holds is an error.
+// int64 or uint64 unless floatOnly, any other number as the float64 whose
+// shortest decimal is that number. A number neither holds is an error.
 func decodeExact(data []byte, floatOnly bool) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
@@ -101,9 +101,12 @@ func exact(v any, floatOnly bool) (any, error) {
 				return u, nil
 			}
 		}
+		// It survives when the float's shortest decimal denotes the same
+		// number: 0.82 does, 9007199254740993 and 1e400 do not.
 		f, err := v.Float64()
 		r, ok := new(big.Rat).SetString(v.String())
-		if err != nil || !ok || new(big.Rat).SetFloat64(f).Cmp(r) != 0 {
+		back, _ := new(big.Rat).SetString(strconv.FormatFloat(f, 'g', -1, 64))
+		if err != nil || !ok || back.Cmp(r) != 0 {
 			return nil, fmt.Errorf("number %s does not survive a float64 round trip", v)
 		}
 		return f, nil
