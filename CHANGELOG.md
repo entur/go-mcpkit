@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/entur/go-mcpkit/compare/v0.2.0...v0.3.0) (2026-11-30)
+
+
+### Features
+
+* add tool packages that a host admits ([#13](https://github.com/entur/go-mcpkit/issues/13)) ([9ec6770](https://github.com/entur/go-mcpkit/commit/9ec6770de1a65d81ed1ccaf4c42d3a250cd4e75a))
+
 ## [0.2.0](https://github.com/entur/go-mcpkit/compare/v0.1.1...v0.2.0) (2026-11-30)
 
 
