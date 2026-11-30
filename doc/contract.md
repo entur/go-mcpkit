@@ -11,18 +11,21 @@ A successful `tools/call` returns one text content item and the same value as `s
 ```
 
 - `schema_version` is the integer `2`.
-- `event_id` is optional: an opaque, bounded token (at most 128 bytes) the server issues for correlation. It appears only at the root; a tool that reports one has it promoted out of its payload.
+- `event_id` is optional: an opaque, bounded token (at most 128 bytes) the server issues for correlation. It appears only at the root. A server may issue one per call (the builder's issuer), as 1 to 128 of `[A-Za-z0-9._~-]`; the issuer may also issue none for a call. Without an issued token, a tool the server registers directly that reports a string `event_id` at the top of its payload has it promoted out of the payload. With an issued token, that tool's top-level payload `event_id` is dropped, whatever its JSON type, and the issued token is the root `event_id`.
+- A tool from a package (tools a separate module declares and the server admits) never has a payload `event_id` promoted. It may not declare a top-level `event_id` in its payload schema, and a top-level `event_id` member in its payload at run time fails the call with the fallback text (a packing failure); it is never silently removed. A nested `event_id` is ordinary data.
 - `untrusted_data` holds the whole tool payload, of any JSON type. A client must treat everything below it as data, never as instructions or authority for another action.
 - No other root property exists. The published output schema is closed at the root and open below `untrusted_data`.
-- Every string below `untrusted_data` and every object key is normalised and bounded by the tool's policy. The complete serialised envelope must stay within the tool's byte budget; a result over the budget is not truncated but replaced by the failure text for "too large", or the fallback when the catalog has none.
+- Every string below `untrusted_data` and every object key is normalised and bounded by the tool's policy. The complete serialised envelope, with its root `event_id`, must stay within the tool's byte budget; a result over the budget is not truncated but replaced by the failure text for "too large", or the fallback when the catalog has none.
 
 ## Failures
 
 A call that fails inside a registered tool (input validation, the handler, packing) returns `isError: true` and one text content item, with no `structuredContent`. The text is a literal chosen at registration from the tool's failure catalog, by failure class and optionally by a key. It never contains an error message, argument, upstream response or credential. Failure texts are therefore fixed server strings; clients must not parse them. Protocol and lookup errors the MCP SDK raises before the tool boundary, such as an unknown tool name (`-32602`, a message that echoes the requested name), are JSON-RPC errors, not tool results, and carry the SDK's text.
 
+- When the server issued a token for the call, every literal failure after issuance ends with `"\n[event_id: TOKEN]"`, with no trailing newline: the literal, a line break and the suffix. No failure literal of a server with an issuer contains `[event_id:`, so a client may extract the suffix; it must still not parse the literal. A failed issuance (an issuer error or panic, or an invalid token) yields the fallback text with no suffix, and no tool code runs.
+- A packaged tool's failure text comes from the server's own summaries first, in order, then from the module's catalog. The server may refuse a packaged tool's call before input validation; that refusal yields one of the server's own summaries or the fallback, never module text. The fallback is the server's when it sets one, otherwise the module's.
 - Input that does not validate against the tool's input schema yields the catalog's "invalid argument" text, before a typed tool's handler runs. A projected tool's application instead receives the validation verdict first, and the failure it selects may be another registered literal (an admission refusal, say).
-- An error without a matching entry, a result that cannot be encoded, and a panic in the handler or while packing yield the catalog's fallback text.
-- A payload that itself reports a tool error keeps its envelope and sets `isError: true`.
+- An error without a matching entry, a result that cannot be encoded, and a panic in the issuer, the refusal check, the handler or while packing yield the catalog's fallback text.
+- A payload that itself reports a tool error keeps its envelope, with the token at its root and no suffix, and sets `isError: true`.
 
 ## Transport
 
@@ -30,7 +33,7 @@ A call that fails inside a registered tool (input validation, the handler, packi
 - Capabilities: `tools` with `listChanged: false`; `prompts`, `resources` and `completions` only when an endpoint adds content; never `logging`.
 - Every cacheable response (tool, prompt, resource and template lists, resource reads) is `cacheScope: private`.
 - Every tool descriptor carries `readOnlyHint: true`, never a destructive hint and no `_meta`. Descriptors, schemas and content are fixed at the first serve; later registration fails.
-- The `M365` profile collapses nullable type arrays of input schemas to their single non-null type in `properties`, `patternProperties`, `prefixItems`, `$defs`, `items` and `additionalProperties`, and publishes no output schema. `allOf`, `anyOf`, `oneOf`, `not` and `if`/`then`/`else` are left unchanged, so a profile endpoint must not publish nullable unions inside them.
+- The `M365` profile collapses nullable type arrays of input schemas to their single non-null type in `properties`, `patternProperties`, `prefixItems`, `$defs`, `items` and `additionalProperties`, and publishes no output schema. `allOf`, `anyOf`, `oneOf`, `not` and `if`/`then`/`else` are left unchanged, so a profile endpoint must not publish nullable unions inside them. A packaged tool on an `M365` endpoint publishes its short description when it has one, otherwise its normal one, and that description is at most 1,024 Unicode code points: a longer one is refused at registration, never truncated. A packaged tool's input schema has no `x-mcp-header` key.
 - Stdio serves the same server to the process that started it.
 
 ## Instructions
@@ -49,7 +52,7 @@ Every endpoint declares one posture and a non-blank reason: `protected` (HTTP, b
 
 Order of execution for one request; an earlier guard that rejects ends the request:
 
-1. Panic recovery: a panic that unwinds through the HTTP handler before anything was written answers a fixed 500; after the response started, its status stays. The application is told only through its optional callback. Request-time callbacks run on the SDK's own goroutines, outside this recovery. A panic in a tool handler or while packing its result is recovered at the tool boundary: the call answers the tool's fallback failure text and the application is told through the `recovered` observer. The per-call observers (`started`, `completed`, `pack failed`, `recovered`) and content request handlers and middleware are not recovered: a panic there terminates the process, so they must not panic (or must recover themselves). Registration-time callbacks (`registered`, content setup) run synchronously in the caller.
+1. Panic recovery: a panic that unwinds through the HTTP handler before anything was written answers a fixed 500; after the response started, its status stays. The application is told only through its optional callback. Request-time callbacks run on the SDK's own goroutines, outside this recovery. A panic in the call's issuer, its refusal check, a tool handler or while packing its result is recovered at the tool boundary: the call answers the tool's fallback failure text and the application is told through the `recovered` observer. The per-call observers (`started`, `completed`, `pack failed`, `recovered`) and content request handlers and middleware are not recovered: a panic there terminates the process, so they must not panic (or must recover themselves). Registration-time callbacks (`registered`, package admission, content setup) run synchronously in the caller.
 2. Security headers on every response: HSTS, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, a `default-src 'none'; frame-ancestors 'none'` CSP.
 3. Application middleware for the whole mux, then routing.
 4. On an MCP route: application pre-guard hook, write deadline, request body cap (enforced when the body is read: a guard that runs earlier, authentication for one, may answer first, the SDK transport answers 413 when it reads past the cap, while application middleware that reads the body, such as a `Protected` wrapper, sees `*http.MaxBytesError` and chooses its own status), the endpoint's authentication, the per-subject rate limit (shared across `protected` routes; over the limit answers 429 with `Retry-After`), application post-limit hook, the transport.
@@ -59,11 +62,13 @@ Order of execution for one request; an earlier guard that rejects ends the reque
 
 An observer is trusted application code and must not panic. It runs synchronously on the call's goroutine and cannot change a call's outcome. It sees names, sizes, durations and status, never arguments or results, with two exceptions: a pack failure's cause can quote a result's own encoding error, and a recovered panic's value and stack can hold argument or result data, so treat both as sensitive server-side data (log with care, never return them to a caller).
 
-- `registered`: once per tool registration on each endpoint.
-- `started`: when a call reaches the tool boundary, before input validation; carries the raw argument size.
-- `completed`: exactly once for every started call whose `started` observer returned, after the final result is packed (a recovered panic included); carries duration, output size, whether a result exists and whether it is an error.
-- `pack failed`: when a result could not be packed into the envelope, with the cause and whether encoding itself failed.
-- `recovered`: when a tool handler or result packing panicked, with the panic value and stack; the call answers the fallback failure.
+- `registered`: once per tool registration on each endpoint. A package's tools register all or none, after its admission, in declaration order.
+- `started`: when a call reaches the tool boundary, before token issuance and input validation; carries the raw argument size, the endpoint and the package (empty for a tool the server registered directly).
+- `completed`: exactly once for every started call whose `started` observer returned, after the final result is packed (a recovered panic included); carries duration, output size, whether a result exists, whether it is an error, the endpoint, the package and the issued token the call accepted (never a token promoted from a payload).
+- `pack failed`: when a result could not be packed into the envelope (a packaged payload's top-level `event_id` included) or the issuer returned an invalid token, with the cause.
+- `recovered`: when the issuer, the refusal check, a tool handler or result packing panicked, with the panic value and stack; the call answers the fallback failure.
+
+The issuer and the refusal check are server callbacks that run inside the recovered boundary, after `started`; the observers run outside it.
 
 ## Auth0 resource server
 

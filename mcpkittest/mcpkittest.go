@@ -39,7 +39,10 @@ func ValidateResults(report func(tool string, err error)) (restore func()) {
 
 // ResultCheck resolves a published output schema as a client holds it (the
 // JSON the server serialized, not the Go value) and returns a validator for
-// one serialized structured result.
+// one serialized structured result. Schema validation decodes schema and
+// result numbers as float64, modeling JavaScript numeric decoding. It does not
+// distinguish every integer beyond the safe-integer range and does not prove
+// arbitrary-precision numeric constraints.
 func ResultCheck(published any) (func(structured []byte) error, error) {
 	raw, err := json.Marshal(published)
 	if err != nil {

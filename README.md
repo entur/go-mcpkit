@@ -72,19 +72,20 @@ func main() {
 }
 ```
 
-[example_test.go](example_test.go) has runnable examples of a protected HTTP endpoint with its own toy authentication and of several endpoints, one with the Microsoft 365 descriptor profile.
+[example_test.go](example_test.go) has runnable examples of a protected HTTP endpoint with its own toy authentication, of several endpoints, one with the Microsoft 365 descriptor profile, and of a host admitting a module's tool package ([ADR 0002](doc/adr/0002-tool-packages.adoc)).
 
 ## Packages
 
 | Package | Purpose |
 |---|---|
-| `mcpkit` | Builder, endpoints, read-only tools, failure catalogs, instructions, observer, `Handler` |
+| `mcpkit` | Builder, endpoints, read-only tools, tool packages, failure catalogs, instructions, observer, `Handler` |
 | `output` | The schema-v2 envelope, output budgets, failure classes, schema generation |
 | `retrieved` | Normalises and bounds externally authored text before it enters a result |
 | `pagepack` | Packs ordered records into size-bounded pages |
 | `httpguard` | The HTTP guards `Handler` composes, for use on their own |
 | `enturauth` | OAuth resource server for Entur's Auth0 tenants: RFC 9068 token validation for a `Protected` endpoint, RFC 9728 metadata |
 | `mcpkittest` | Test helpers; import only from `_test.go` files |
+| `mcpkittest/packagetest` | Checks a module's tool package on both descriptor profiles, the way a host serves it; import only from `_test.go` files |
 | `mcpkittest/enturauthtest` | An in-memory Auth0 stand-in that mints test tokens; import only from `_test.go` files |
 
 ## Protected HTTP with Auth0

@@ -61,7 +61,7 @@ func instructions(t testing.TB) Instructions {
 
 func endpoint(t testing.TB, b *Builder, profile Profile, content Content) *Endpoint {
 	t.Helper()
-	ep, err := b.Endpoint(t.Name(), EndpointOptions{Implementation: mcp.Implementation{Name: "test", Version: "1"},
+	ep, err := b.Endpoint(fmt.Sprint(t.Name(), len(b.endpoints)), EndpointOptions{Implementation: mcp.Implementation{Name: "test", Version: "1"},
 		Access: LocalProcess("test"), Instructions: instructions(t), Profile: profile, Content: content})
 	if err != nil {
 		t.Fatal(err)
@@ -201,6 +201,9 @@ func TestToolRegistrationRefusals(t *testing.T) {
 		{"policy", func(r *ReadTool[in, out]) { r.Output.MaxStringBytes = 0 }, "budgets"},
 		{"no fallback", func(r *ReadTool[in, out]) { r.Failures.Fallback = "" }, "fallback"},
 		{"nil class", func(r *ReadTool[in, out]) { r.Failures.Ordered = []Summary{{Text: "x"}} }, "comparable class"},
+		{"unhashable class", func(r *ReadTool[in, out]) {
+			r.Failures.Ordered = []Summary{{Class: unhashable{[]string{"x"}}, Text: "x"}}
+		}, "comparable class"},
 		{"blank text", func(r *ReadTool[in, out]) { r.Failures.Ordered = []Summary{{Class: errGone, Text: " "}} }, "usable text"},
 		{"duplicate", func(r *ReadTool[in, out]) {
 			r.Failures.Ordered = []Summary{{Class: errGone, Text: "a"}, {Class: errGone, Text: "b"}}
@@ -418,9 +421,9 @@ func TestReadToolBoundary(t *testing.T) {
 	// A panic while packing is recovered the same way: one completion with
 	// the fallback failure, one recovery, nothing escapes.
 	started, completed, recovered = nil, nil, nil
-	h := full.endpoints[0].handler("echo", mustResolve(t), policy, failures, func(context.Context, *mcp.CallToolRequest, json.RawMessage, any, error) (any, bool, error) {
+	h := full.endpoints[0].handler(&callee{name: "echo", schema: mustResolve(t), policy: policy, failures: failures, invoke: func(context.Context, *mcp.CallToolRequest, json.RawMessage, any, error) (any, bool, error) {
 		return panicMarshaler{}, false, nil
-	}, nil)
+	}})
 	res, err := h(context.Background(), &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Arguments: json.RawMessage(`{}`)}})
 	if err != nil || !res.IsError || text(res) != failures.Fallback || fmt.Sprint(started, completed, recovered) != "[2 true] [true true] [echo marshal panic true]" {
 		t.Errorf("packing panic: err=%v res=%v started=%v completed=%v recovered=%v", err, res, started, completed, recovered)
@@ -462,7 +465,7 @@ func TestCallbacksOutsideRecovery(t *testing.T) {
 		tc.obs.Completed = func(context.Context, Completion) { completed++ }
 		tc.obs.Recovered = func(context.Context, Recovery) { recovered = true }
 		ep := endpoint(t, New(Options{Observer: tc.obs}), ProfileDefault, nil)
-		h := ep.handler("t", mustResolve(t), policy, failures, tc.invoke, tc.check)
+		h := ep.handler(&callee{name: "t", schema: mustResolve(t), policy: policy, failures: failures, invoke: tc.invoke, check: tc.check})
 		func() {
 			defer func() {
 				if recover() == nil {

@@ -1,0 +1,283 @@
+= 2. Tool packages: tools a module ships and a host admits
+
+Date: 2026-11-30
+
+== Status
+
+Accepted. Ships in v0.3.0. No exported function signature changes, and a nil
+`Options.EventID` keeps every existing wire behaviour. New struct fields are a
+source change for unkeyed literals (see Consequences).
+
+== Context
+
+A server built on this kit can serve tools that another team writes and
+maintains in its own Go module. Before this change a server registered each
+tool itself with `AddReadTool` or `AddProjectedReadTool`, and applied its own
+policy per tool in its own code: which failure texts it owns, output budgets,
+which endpoint, a per-call correlation token, and refusing some callers. A
+module that wanted to ship a tool would have to receive the `*Endpoint` and
+register itself. It could then bypass the server's policy, register half of its
+tools when a later one failed, and would have to issue correlation tokens and
+refuse callers without knowing who calls.
+
+The design was reached by two independent proposals (one Claude, one Codex), a
+critique round with concrete failure scenarios, and convergence on every point.
+
+== Decision
+
+=== Roles
+
+* The *module* declares a `Package` value: its tools (descriptors, typed
+  handlers, output policies, failure catalogs, optional short descriptions)
+  and an owner. Its factory takes the dependencies the host built, for example
+  `func Tools(store Store) mcpkit.Package`. It never receives an endpoint, a
+  builder, the SDK server or host configuration.
+* The *host* builds the module's dependencies and owns their credentials,
+  goroutines and shutdown. It chooses the endpoints and calls `AddPackage` once
+  per endpoint with its `HostPolicy`.
+* The *kit* registers every tool, packaged or direct, through the one core in
+  `tool.go`.
+
+=== API
+
+[source,go]
+----
+type Owner struct{ Team, Contact string }
+
+// PackageInfo is a package's fixed provenance. Zero for direct tools.
+type PackageInfo struct {
+	Name  string
+	Owner Owner
+}
+
+type Package struct {
+	Name  string
+	Owner Owner
+	Tools []Tool
+}
+
+// Tool is built only by Read or Projected; the zero Tool is refused.
+type Tool struct{ /* unexported */ }
+
+func Read[I, O any](t ReadTool[I, O]) Tool
+func Projected(t ProjectedTool) Tool
+
+// WithShortDescription returns a copy that uses text on a ProfileM365 endpoint.
+func (t Tool) WithShortDescription(text string) Tool
+
+// ToolInfo is what the host admits: the final wording for this endpoint and
+// the output budget.
+type ToolInfo struct {
+	Name, Title, Description string
+	Output                   output.Policy
+}
+
+type HostPolicy struct {
+	// Admit sees the package and detached copies of every prepared tool
+	// before any registers. An error refuses the whole package.
+	Admit func(PackageInfo, []ToolInfo) error
+	// Authorize runs for every call after event issuance and before input
+	// validation or module code. An error refuses the call.
+	Authorize func(ctx context.Context, tool string) error
+	// Failures are searched before the module's catalog. Unkeyed only.
+	Failures []Summary
+	// Fallback, when non-empty, replaces the module's fallback.
+	Fallback string
+}
+
+func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error
+----
+
+Additive fields:
+
+* `Options.EventID func(context.Context, Start) (string, error)`: the
+  builder-wide correlation issuer.
+* `Start.Endpoint`, `Start.Package`, `Completion.Endpoint`,
+  `Completion.Package`, `Completion.EventID`.
+
+=== Registration
+
+`AddPackage` prepares every tool, admits the package, then commits it all or
+nothing. A returned error leaves the endpoint's tools, its SDK tool list and the
+`Registered` observations unchanged.
+
+. *Validate the package.* The name matches `[a-z][a-z0-9._-]{0,63}` and is
+  unique on the endpoint. `Owner.Team` (at most 128 bytes) and `Owner.Contact`
+  (at most 256 bytes) are non-blank, valid UTF-8, free of control and format
+  characters, and have no leading or trailing space. There is at least one
+  tool. Tool names match `[A-Za-z0-9_.-]{1,128}` and are unique within the
+  package and on the endpoint.
+. *Prepare each tool* without touching the endpoint: every check the direct
+  path makes (descriptor, title, schemas, policy, catalog), plus:
+** no top-level `event_id` property in the payload schema, whether typed or
+   projected, on both profiles. The check looks at the property map itself.
+   `removeEventID` reports whether the property is required, not whether it
+   exists;
+** no key named `x-mcp-header` anywhere in the frozen input schema. The SDK
+   panics on header annotations it rejects, after earlier tools were added;
+** on `ProfileM365`, an effective description (the short one if given,
+   otherwise the normal one) of at most 1,024 Unicode code points. A short
+   description that is given is validated on every profile. Text is refused,
+   never truncated.
+. *Validate the host policy.* Host summaries are unkeyed, have comparable
+  classes, unique classes and usable literals. `Fallback` is `""` or a usable
+  literal. The host catalog and the module catalog are copied and validated
+  separately, so the same class may appear in both. Prepared handlers keep only
+  the copies, and both catalogs are frozen before `Admit` runs. Later changes to
+  caller-owned slices cannot change a class, a key or a literal, and cannot
+  bypass the reserved-marker check.
+. *Reserved marker.* When `Options.EventID` is set, no failure literal of any
+  registration, direct or packaged, host or module, may contain `[event_id:`.
+. *Admit.* `Admit` is called once with detached values. Changing them changes
+  nothing. It must not register tools or serve.
+. *Commit* under the builder lock: check again that the builder is not sealed,
+  that no name collides, and, when a catalog filter is installed, that
+  `len(ep.tools) + len(prepared) < mcp.DefaultPageSize`. Equality is a
+  registration error, as at seal time. Then add every tool to the SDK and emit one
+  `Registered` per tool, in declaration order.
+
+Registering the same package on two endpoints is two calls. There is no
+transaction across endpoints: if the second call fails, the host aborts
+startup.
+
+=== Calls
+
+For each call to a registered tool:
+
+. `Started`, with endpoint and package provenance.
+. Inside the boundary's recovery, the issuer runs when `Options.EventID` is
+  set. `("", nil)` means no token for this call. An error, a panic, or a
+  non-empty token outside `[A-Za-z0-9._~-]{1,128}` fails the call with the
+  effective fallback and no suffix, and runs no module code. A panic reaches
+  `Recovered` and an invalid token reaches `PackFailed`. A token returned
+  together with an error is discarded. An accepted token is kept through every
+  later failure.
+. For a packaged tool, `Authorize`. An error is matched against the host
+  summaries only. A miss gives the effective fallback. Module code does not
+  run.
+. Input validation and the existing typed or projected handler path, unchanged.
+. Packing:
+** A direct tool with no token packs exactly as before, including payload
+   promotion.
+** A direct tool with a token drops a top-level payload `event_id`, whatever its
+   JSON type, and stamps the token.
+** A packaged tool never promotes a payload `event_id`. A top-level member of
+   that name at run time is a packing failure (`PackFailed`, effective
+   fallback), never silently removed. A nested `event_id` is ordinary data.
+** Every mode shares one marshal, normalize and measure implementation. The
+   handler value is marshalled once. The top-level `event_id` check and the
+   collision policy apply to those same bytes, never to a separate precheck that
+   marshals again. The budget is measured once, on the final envelope with the
+   token included.
+. A literal failure with an accepted token is `literal + "\n[event_id: " + token
+  + "]"`, with no trailing newline. A projected payload that reports a tool error
+  keeps its envelope, with the token at the root and no suffix.
+. `Completed`, with provenance and the accepted token. A token promoted from a
+  payload is never reported as `EventID`.
+
+A host migrates direct tools one at a time. Its issuer returns `("", nil)` for
+tools that still mint their own token, for example `Start.Package.Name == ""`.
+
+=== Failure text for packaged tools
+
+* For validation errors, module errors and oversized envelopes, the host
+  summaries come first, in order, matched with `errors.Is`. A host match never
+  runs the module's `Key` selector. Only on a host miss does the module's
+  catalog apply, with its own `Key`.
+* An error returned by `Authorize` is matched against the host summaries only.
+  A miss gives the effective fallback, never module text, and never runs the
+  module's `Key`.
+* The effective fallback is the host `Fallback` when it is set, otherwise the
+  module's. It answers unmatched errors, encoding failures, panics and issuer
+  failures.
+* An oversized envelope selects the effective too-large text as today.
+* Direct tools keep their existing selection.
+
+=== Test support
+
+`mcpkittest/packagetest` provides `Case{Tool, Arguments, WantError, Check}` and
+`Check(t, p, cases)`. `Check` registers the package through `AddPackage` on a
+default endpoint and a `ProfileM365` endpoint, with a deterministic test issuer.
+It serves them through `Handler` over an in-memory `RoundTripper` (no socket).
+
+* It requires at least one successful case per tool and refuses cases for
+  unknown tools.
+* Envelope results, including a projected payload with `isError: true`: it
+  validates each one, on both profiles, against the schema the default endpoint
+  published, and checks that the text JSON and the structured content are the
+  same envelope, with no suffix. Schema validation uses float64 numbers like
+  JavaScript clients and does not distinguish integers beyond 2^53; the text
+  and structured envelopes are compared separately without that rounding.
+* Literal failures: it requires `isError: true`, one text item and no structured
+  content. It requires the exact suffix only when a token was accepted, and
+  otherwise the bare literal. The runner's test issuer supplies a token for
+  ordinary cases.
+
+It lives in a subpackage because the root tests import `mcpkittest`.
+
+=== Wire contract
+
+`doc/contract.md` changes in the same pull request:
+
+* the issuer and payload `event_id` rules;
+* the failure suffix and the reserved marker;
+* host-first failure selection;
+* the M365 description rule;
+* the new observer fields and the callbacks that now run inside the recovered
+  boundary.
+
+=== Not in this change
+
+* caller identity for modules;
+* import or dependency guards;
+* per-package metrics;
+* a host description override;
+* keyed host summaries;
+* transactions across endpoints;
+* any sandbox.
+
+== Consequences
+
+=== Positive
+
+* A module adds its tools to any host on this kit with one call per endpoint.
+  The host keeps admission, refusals, failure wording and correlation, and the
+  module needs no host code or identity.
+* Correlation reaches failed calls in a form the model can read and cite, with
+  no change to structured results or output schemas.
+* A host can move its own direct tools to host-issued tokens one at a time.
+
+=== Negative
+
+* Module code runs in the host's process with the host's privileges. The kit
+  constrains how tools register and how calls cross the boundary, not what a
+  handler does. The host's review of a module version bump is the admission
+  control.
+* With an issuer set, failure text is no longer only a literal: it may end with
+  the token suffix. Clients must not parse the literal. They may extract the
+  suffix.
+* New fields on `Options`, `Start` and `Completion` break unkeyed composite
+  literals of those types in any consumer, production builder setup included.
+  Keyed literals keep compiling. This is a v0.x source change, and consuming
+  servers are checked before release.
+* A packaged tool whose dynamic payload carries a top-level `event_id` fails at
+  run time instead of losing that field.
+
+== Alternatives
+
+* *The module registers itself* (`func(*Endpoint, HostPolicy) error`): it can
+  ignore the policy, register partially or serve early.
+* *An open `Package` interface*: method calls that can change between calls and
+  typed nils, with no gain over a struct snapshotted once.
+* *A loop over `AddReadTool`*: leaves a callable first tool and a fired
+  `Registered` event when a later tool fails.
+* *Host and module catalogs concatenated*: the duplicate check refuses host
+  overrides, and the module's `Key` selector runs before host refusals.
+* *An issuer that must always return a token*: replaces every direct tool's
+  payload token at once and breaks the host's existing joins on those tokens.
+* *Silently dropping a package payload's `event_id`*: loses a domain identifier
+  with no signal, and an open schema cannot catch it.
+* *Error `structuredContent`*: clients validate it against the cached output
+  schema even when `isError` is set.
+* *Result `_meta` only*: hosts that withhold `_meta` from the model leave it
+  nothing to cite.

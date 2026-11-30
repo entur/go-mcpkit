@@ -1,12 +1,16 @@
 package output
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/entur/go-mcpkit/internal/pack"
+)
 
 // ErrResultTooLarge identifies a logical result that exceeded a server-side
 // expansion or output budget, including the centrally enforced complete
 // schema-v2 envelope budget. Public callers receive a fixed safe summary; the
 // detailed size remains server-side only.
-var ErrResultTooLarge = errors.New("tool result exceeds output budget")
+var ErrResultTooLarge = pack.ErrTooLarge
 
 // Failure classes a handler may wrap an error with so the public message can
 // name which kind of failure it was. Only the sentinel crosses the boundary,

@@ -1,0 +1,296 @@
+// Package packagetest checks a module's mcpkit.Package the way a host serves
+// it: registered with AddPackage on a default and a ProfileM365 endpoint of
+// one builder, with an issuer that gives every call EventID, and called
+// through mcpkit's Handler over an in-memory transport, with no socket.
+// Schema validation uses float64 numbers like JavaScript clients and does not
+// distinguish integers beyond 2^53; the text and structured envelopes are
+// compared separately, from the raw responses, without that rounding.
+// Import it only from _test.go files.
+package packagetest
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/entur/go-mcpkit"
+	"github.com/entur/go-mcpkit/mcpkittest"
+)
+
+// EventID is the token the runner's issuer gives every call.
+const EventID = "packagetest"
+
+// bodyBytes is the runner's request body cap.
+const bodyBytes = 1 << 20
+
+// Case is one call of a package tool, made on both endpoints.
+type Case struct {
+	Tool      string
+	Arguments any
+	// WantError is the result's isError: a literal failure, or a projected
+	// payload that reports a tool error.
+	WantError bool
+	// Check, when set, asserts what the runner cannot, once per endpoint.
+	Check func(testing.TB, *mcp.CallToolResult)
+}
+
+// Check registers p and runs cases. It requires a successful case for every
+// tool and refuses cases for tools p does not declare. Every envelope result
+// must validate, on both profiles, against the output schema the default
+// endpoint published, with its text and structured content the same
+// envelope and EventID at its root; every literal failure must be one text
+// item, with no structured content, ending in the EventID suffix.
+func Check(t *testing.T, p mcpkit.Package, cases []Case) {
+	t.Helper()
+	for _, err := range run(t, p, cases) {
+		t.Error(err)
+	}
+}
+
+func run(t testing.TB, p mcpkit.Package, cases []Case) []error {
+	ctx := t.Context()
+	profiles := [...]struct {
+		name    string
+		profile mcpkit.Profile
+	}{{"default", mcpkit.ProfileDefault}, {"m365", mcpkit.ProfileM365}}
+	var tools []string
+	host := mcpkit.HostPolicy{Admit: func(_ mcpkit.PackageInfo, infos []mcpkit.ToolInfo) error {
+		tools = tools[:0]
+		for _, info := range infos {
+			tools = append(tools, info.Name)
+		}
+		return nil
+	}}
+	b := mcpkit.New(mcpkit.Options{EventID: func(context.Context, mcpkit.Start) (string, error) { return EventID, nil }})
+	rule, err := mcpkit.UntrustedDataRule(mcpkit.English, "a package test result", "", "")
+	if err != nil {
+		return []error{err}
+	}
+	var routes []mcpkit.Route
+	for _, pr := range profiles {
+		ep, err := b.Endpoint(pr.name, mcpkit.EndpointOptions{Implementation: mcp.Implementation{Name: "packagetest", Version: "0"},
+			Access: mcpkit.PublicReadOnly("package test"), Instructions: rule, Profile: pr.profile})
+		if err == nil {
+			err = ep.AddPackage(p, host)
+		}
+		if err != nil {
+			return []error{err}
+		}
+		routes = append(routes, mcpkit.Route{Path: "/" + pr.name, Endpoint: ep})
+	}
+	if errs := coverage(tools, cases); errs != nil {
+		return errs
+	}
+	h, err := b.Handler(mcpkit.HTTPOptions{Routes: routes, BodyBytes: bodyBytes, WriteDeadline: time.Minute})
+	if err != nil {
+		return []error{err}
+	}
+	client := &http.Client{Transport: inMemory{h}}
+	schemas, err := published(ctx, client, routes[0].Path)
+	if err != nil {
+		return []error{err}
+	}
+	var errs []error
+	checks := map[string]func([]byte) error{}
+	for _, tool := range tools {
+		if schemas[tool] == nil {
+			errs = append(errs, fmt.Errorf("%s: the default endpoint lists no output schema", tool))
+		} else if checks[tool], err = mcpkittest.ResultCheck(schemas[tool]); err != nil {
+			errs = append(errs, fmt.Errorf("%s: published output schema: %w", tool, err))
+		}
+	}
+	if errs != nil {
+		return errs
+	}
+	for _, c := range cases {
+		params := map[string]any{"name": c.Tool}
+		if c.Arguments != nil {
+			params["arguments"] = c.Arguments
+		}
+		for _, r := range routes {
+			raw, err := rpc(ctx, client, r.Path, "tools/call", params)
+			if err == nil {
+				err = verify(raw, c.WantError, checks[c.Tool])
+			}
+			var res mcp.CallToolResult
+			if err == nil && c.Check != nil {
+				if err = json.Unmarshal(raw, &res); err == nil {
+					c.Check(t, &res)
+				}
+			}
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%s on %s: %w", c.Tool, r.Path[1:], err))
+			}
+		}
+	}
+	return errs
+}
+
+// published returns the raw output schema of every tool path lists, over
+// every page.
+func published(ctx context.Context, client *http.Client, path string) (map[string]json.RawMessage, error) {
+	schemas := map[string]json.RawMessage{}
+	params := map[string]any{}
+	for {
+		var page struct {
+			Tools      []listed `json:"tools"`
+			NextCursor string   `json:"nextCursor"`
+		}
+		raw, err := rpc(ctx, client, path, "tools/list", params)
+		if err == nil {
+			err = json.Unmarshal(raw, &page)
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, tool := range page.Tools {
+			schemas[tool.Name] = tool.OutputSchema
+		}
+		if page.NextCursor == "" {
+			return schemas, nil
+		}
+		params["cursor"] = page.NextCursor
+	}
+}
+
+// listed is a tools/list entry, its output schema as the server wrote it.
+type listed struct {
+	Name         string          `json:"name"`
+	OutputSchema json.RawMessage `json:"outputSchema"`
+}
+
+type rpcError struct {
+	Message string `json:"message"`
+}
+
+type textItem struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+// rpc posts one JSON-RPC request to path and returns its result's raw bytes.
+func rpc(ctx context.Context, client *http.Client, path, method string, params any) (json.RawMessage, error) {
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://packagetest"+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var msg struct {
+		Result json.RawMessage `json:"result"`
+		Error  *rpcError       `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&msg); err != nil {
+		return nil, fmt.Errorf("%s: HTTP %d: %w", method, resp.StatusCode, err)
+	}
+	if msg.Error != nil {
+		return nil, fmt.Errorf("%s: %s", method, msg.Error.Message)
+	}
+	return msg.Result, nil
+}
+
+// coverage requires a successful case for every tool and no case for an
+// unknown tool.
+func coverage(tools []string, cases []Case) []error {
+	var errs []error
+	ok := map[string]bool{}
+	for _, c := range cases {
+		if !slices.Contains(tools, c.Tool) {
+			errs = append(errs, fmt.Errorf("case for unknown tool %q", c.Tool))
+		}
+		ok[c.Tool] = ok[c.Tool] || !c.WantError
+	}
+	for _, tool := range tools {
+		if !ok[tool] {
+			errs = append(errs, fmt.Errorf("tool %q has no successful case", tool))
+		}
+	}
+	return errs
+}
+
+// verify checks one raw tools/call result against the wire contract. The
+// text and structured envelopes are compared with exact numbers.
+func verify(raw json.RawMessage, wantError bool, check func([]byte) error) error {
+	var res struct {
+		Content           []textItem      `json:"content"`
+		StructuredContent json.RawMessage `json:"structuredContent"`
+		IsError           bool            `json:"isError"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return err
+	}
+	if res.IsError != wantError {
+		return fmt.Errorf("isError = %t, want %t", res.IsError, wantError)
+	}
+	if len(res.Content) != 1 || res.Content[0].Type != "text" {
+		return errors.New("the result is not one text item")
+	}
+	text := res.Content[0].Text
+	if len(res.StructuredContent) == 0 || string(res.StructuredContent) == "null" {
+		literal, ok := strings.CutSuffix(text, "\n[event_id: "+EventID+"]")
+		if !res.IsError || !ok || strings.TrimSpace(literal) == "" {
+			return fmt.Errorf("%q is neither an envelope nor a literal failure with the event_id suffix", text)
+		}
+		return nil
+	}
+	if err := check(res.StructuredContent); err != nil {
+		return fmt.Errorf("the envelope does not validate against the published output schema: %w", err)
+	}
+	fromText, err := decode([]byte(text))
+	fromStructured, err2 := decode(res.StructuredContent)
+	if err != nil || err2 != nil || !reflect.DeepEqual(fromText, fromStructured) {
+		return fmt.Errorf("the text %q is not the structured envelope", text)
+	}
+	if root, _ := fromText.(map[string]any); root["event_id"] != EventID {
+		return fmt.Errorf("event_id = %v, want %q", root["event_id"], EventID)
+	}
+	return nil
+}
+
+// decode decodes exactly one JSON value, keeping numbers as json.Number.
+func decode(data []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("trailing data after the JSON value")
+	}
+	return v, nil
+}
+
+// inMemory serves requests with h directly, with no socket.
+type inMemory struct{ h http.Handler }
+
+func (m inMemory) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	if r.Body == nil {
+		r.Body = http.NoBody
+	}
+	rec := httptest.NewRecorder()
+	m.h.ServeHTTP(rec, r)
+	return rec.Result(), nil
+}
