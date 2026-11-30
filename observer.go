@@ -24,8 +24,8 @@ type Observer struct {
 	// PackFailed fires when a result could not be packed into the envelope,
 	// or the issuer returned an invalid token.
 	PackFailed func(context.Context, PackFailure)
-	// Recovered fires when the issuer, Authorize, a handler or result
-	// packing panicked; the call then answers the effective fallback text.
+	// Recovered fires when the issuer, a write policy's or package's
+	// Authorize, a handler or result packing panicked; the call then answers the effective fallback text.
 	Recovered func(context.Context, Recovery)
 }
 
@@ -35,6 +35,9 @@ type Start struct {
 	// Endpoint names the endpoint; Package is zero for a direct tool.
 	Endpoint string
 	Package  PackageInfo
+	// ReadOnly is false for a write tool. It describes the declaration, not
+	// what the handler does.
+	ReadOnly bool
 	// InputBytes is the length of the raw arguments JSON; HasInput is false
 	// when the request carried no parameters.
 	InputBytes int
@@ -47,6 +50,9 @@ type Completion struct {
 	// Endpoint names the endpoint; Package is zero for a direct tool.
 	Endpoint string
 	Package  PackageInfo
+	// ReadOnly is false for a write tool. It describes the declaration; it
+	// does not prove whether a write committed.
+	ReadOnly bool
 	// EventID is the token Options.EventID issued and the call accepted,
 	// never one a payload carried.
 	EventID  string
@@ -57,7 +63,9 @@ type Completion struct {
 	// goroutine exited through runtime.Goexit.
 	OutputBytes int
 	HasOutput   bool
-	IsError     bool
+	// IsError is the response's status. For a write it is not proof that
+	// nothing was written.
+	IsError bool
 }
 
 // PackFailure describes a result that could not be packed, or an invalid

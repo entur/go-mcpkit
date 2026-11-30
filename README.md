@@ -1,6 +1,6 @@
 # go-mcpkit
 
-Shared Go building blocks for Entur's [Model Context Protocol](https://modelcontextprotocol.io) (MCP) servers: read-only tools whose results all cross one trust boundary, served over stdio or stateless HTTP.
+Shared Go building blocks for Entur's [Model Context Protocol](https://modelcontextprotocol.io) (MCP) servers: tools whose results all cross one trust boundary, served over stdio or stateless HTTP. Tools are read-only by default; an additive write is served only where a host enables it on purpose.
 
 **Status:** `v0.1.0`. The API may still change before 1.0.
 
@@ -15,7 +15,7 @@ Every server built with the kit behaves the same on the wire. The normative desc
 - Every successful result is a schema-v2 envelope `{schema_version, event_id, untrusted_data}`; server data lives only below `untrusted_data`.
 - A call that fails inside a registered tool returns one of its fixed error texts, chosen at registration; an error's own text is never rendered. SDK protocol errors (an unknown tool name, say) are JSON-RPC errors.
 - The transport is stateless with JSON responses. Tools by default (prompts, resources and completions are opt-in content), `listChanged: false`, no logging capability, `private` cache scope on every cacheable result.
-- Tools are read-only, and their descriptors and schemas are frozen at registration.
+- Tools are read-only by default, and their descriptors and schemas are frozen at registration. An additive write (`WriteTool`) is served only on a `Protected` HTTP endpoint with a `WritePolicy` whose authorizer runs on every write call, and, for a package, only with `HostPolicy.AllowWrites` ([ADR 0003](doc/adr/0003-write-tools.adoc)). Its annotations say `readOnlyHint: false`, `destructiveHint: false` and its declared `idempotentHint`. A failed write is never proof that nothing was written.
 - Each endpoint states an access posture and a reason: `Protected` (HTTP behind the application's authentication), `PublicReadOnly`, or `LocalProcess` (stdio only). The zero value is refused.
 - HTTP guards run in a fixed order: panic recovery, security headers, write deadline, body cap, authentication, subject rate limit, transport.
 - `enturauth` makes a `Protected` endpoint an OAuth resource server for one Entur Auth0 issuer; the bearer never reaches a tool handler.
@@ -72,20 +72,20 @@ func main() {
 }
 ```
 
-[example_test.go](example_test.go) has runnable examples of a protected HTTP endpoint with its own toy authentication, of several endpoints, one with the Microsoft 365 descriptor profile, and of a host admitting a module's tool package ([ADR 0002](doc/adr/0002-tool-packages.adoc)).
+[example_test.go](example_test.go) has runnable examples of a protected HTTP endpoint with its own toy authentication, of several endpoints, one with the Microsoft 365 descriptor profile, of a host admitting a module's tool package ([ADR 0002](doc/adr/0002-tool-packages.adoc)), and of a host serving a module's additive write on a protected endpoint ([ADR 0003](doc/adr/0003-write-tools.adoc)).
 
 ## Packages
 
 | Package | Purpose |
 |---|---|
-| `mcpkit` | Builder, endpoints, read-only tools, tool packages, failure catalogs, instructions, observer, `Handler` |
+| `mcpkit` | Builder, endpoints, read-only tools, additive write tools, tool packages, failure catalogs, instructions, observer, `Handler` |
 | `output` | The schema-v2 envelope, output budgets, failure classes, schema generation |
 | `retrieved` | Normalises and bounds externally authored text before it enters a result |
 | `pagepack` | Packs ordered records into size-bounded pages |
 | `httpguard` | The HTTP guards `Handler` composes, for use on their own |
 | `enturauth` | OAuth resource server for Entur's Auth0 tenants: RFC 9068 token validation for a `Protected` endpoint, RFC 9728 metadata |
 | `mcpkittest` | Test helpers; import only from `_test.go` files |
-| `mcpkittest/packagetest` | Checks a module's tool package on both descriptor profiles, the way a host serves it; import only from `_test.go` files |
+| `mcpkittest/packagetest` | Checks a module's tool package on both descriptor profiles, the way a host serves it (`CheckWrites` for a package with writes); import only from `_test.go` files |
 | `mcpkittest/enturauthtest` | An in-memory Auth0 stand-in that mints test tokens; import only from `_test.go` files |
 
 ## Protected HTTP with Auth0

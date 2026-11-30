@@ -205,7 +205,7 @@ func TestAddPackageIsFrozen(t *testing.T) {
 	f.host.Authorize = func(context.Context, string) error { return errDenied }
 
 	if fmt.Sprint(registered) != "[p.echo p.proj p.echo p.proj]" ||
-		fmt.Sprint(admitted) != "[[{p.echo Echo echoes {512 64}} {p.proj Projected projects {512 64}}] [{p.echo Echo echoes {512 64}} {p.proj Projected short {512 64}}]]" {
+		fmt.Sprint(admitted) != "[[{p.echo Echo echoes {512 64} true false true} {p.proj Projected projects {512 64} true false true}] [{p.echo Echo echoes {512 64} true false true} {p.proj Projected short {512 64} true false true}]]" {
 		t.Errorf("registered %v, admitted %v", registered, admitted)
 	}
 	for profile, s := range cs {

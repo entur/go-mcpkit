@@ -23,8 +23,9 @@ A call that fails inside a registered tool (input validation, the handler, packi
 
 - When the server issued a token for the call, every literal failure after issuance ends with `"\n[event_id: TOKEN]"`, with no trailing newline: the literal, a line break and the suffix. No failure literal of a server with an issuer contains `[event_id:`, so a client may extract the suffix; it must still not parse the literal. A failed issuance (an issuer error or panic, or an invalid token) yields the fallback text with no suffix, and no tool code runs.
 - A packaged tool's failure text comes from the server's own summaries first, in order, then from the module's catalog. The server may refuse a packaged tool's call before input validation; that refusal yields one of the server's own summaries or the fallback, never module text. The fallback is the server's when it sets one, otherwise the module's.
+- A write is also refused, before input validation, by the endpoint's write check (see [Writes](#writes)). A packaged write's refusal yields one of the server's own summaries or the fallback, never module text; a write the server registered directly answers from its own catalog.
 - Input that does not validate against the tool's input schema yields the catalog's "invalid argument" text, before a typed tool's handler runs. A projected tool's application instead receives the validation verdict first, and the failure it selects may be another registered literal (an admission refusal, say).
-- An error without a matching entry, a result that cannot be encoded, and a panic in the issuer, the refusal check, the handler or while packing yield the catalog's fallback text.
+- An error without a matching entry, a result that cannot be encoded, and a panic in the issuer, a refusal check, the handler or while packing yield the catalog's fallback text.
 - A payload that itself reports a tool error keeps its envelope, with the token at its root and no suffix, and sets `isError: true`.
 
 ## Transport
@@ -32,7 +33,7 @@ A call that fails inside a registered tool (input validation, the handler, packi
 - HTTP is the MCP streamable transport in **stateless** mode with **JSON responses**: no session, no server-initiated stream, one JSON response per response-bearing request. Exceptions: a notification is answered 202 with no body, and `subscriptions/listen` is answered by the SDK as a short `text/event-stream` that closes at once under the locked capabilities.
 - Capabilities: `tools` with `listChanged: false`; `prompts`, `resources` and `completions` only when an endpoint adds content; never `logging`.
 - Every cacheable response (tool, prompt, resource and template lists, resource reads) is `cacheScope: private`.
-- Every tool descriptor carries `readOnlyHint: true`, never a destructive hint and no `_meta`. Descriptors, schemas and content are fixed at the first serve; later registration fails.
+- A tool's effect hints follow its declaration, never a module's claim. A read-only tool's descriptor carries `readOnlyHint: true` and never `destructiveHint: true`. A write's descriptor carries `readOnlyHint: false`, `destructiveHint: false` and `idempotentHint` exactly as the write is declared, all three present; a write that claims `readOnlyHint: true`, `destructiveHint: true`, or `idempotentHint: true` while not declared idempotent is refused at registration. `openWorldHint` is the descriptor's own on both, absent meaning true. No descriptor carries `_meta`. Descriptors, schemas and content are fixed at the first serve; later registration fails.
 - The `M365` profile collapses nullable type arrays of input schemas to their single non-null type in `properties`, `patternProperties`, `prefixItems`, `$defs`, `items` and `additionalProperties`, and publishes no output schema. `allOf`, `anyOf`, `oneOf`, `not` and `if`/`then`/`else` are left unchanged, so a profile endpoint must not publish nullable unions inside them. A packaged tool on an `M365` endpoint publishes its short description when it has one, otherwise its normal one, and that description is at most 1,024 Unicode code points: a longer one is refused at registration, never truncated. A packaged tool's input schema has no `x-mcp-header` key.
 - Stdio serves the same server to the process that started it.
 
@@ -46,13 +47,22 @@ An optional list of examples sits between two em dashes after the result name; g
 
 ## Access posture
 
-Every endpoint declares one posture and a non-blank reason: `protected` (HTTP, behind the application's authentication), `public-read-only` (HTTP or stdio, open data), or `local-process` (stdio only, never HTTP). A `protected` endpoint is never served over stdio. An endpoint without a posture is refused.
+Every endpoint declares one posture and a non-blank reason: `protected` (HTTP, behind the application's authentication), `public-read-only` (HTTP or stdio, open data), or `local-process` (stdio only, never HTTP). A `protected` endpoint is never served over stdio. An endpoint without a posture is refused. Writes are served only on a `protected` endpoint, and so only over HTTP; a `public-read-only` or `local-process` endpoint serves read-only tools alone.
+
+## Writes
+
+A tool is read-only unless it is declared as an additive write: one that adds a record and never changes or deletes existing state. There is no destructive write.
+
+- A write registers only on a `protected` endpoint whose server enabled writes with a write check, and a module's package with a write only when the server also admits writes for that package. Without either, the registration (the whole package) is refused; no tool is omitted or relabelled as read-only to fit.
+- Call order for a write, inside the tool boundary: token issuance, the endpoint's write check, the package's refusal check when set, input validation and decoding, the handler, packing. A refusal, an invalid input and a panic in any check run no handler. Reads keep their order.
+- Authentication says who calls, not that the caller may write or that a person approved the text a model sent. Descriptor hints and model arguments are never approval; the server's write check and its application decide that.
+- A failure is not proof that nothing was written: the handler may commit and then fail, panic, return a result that cannot be packed, or lose its response. The server never retries or rolls back a write and never states that nothing was written; every failure text a write can answer with holds for an unknown outcome. `isError` is the response's status, not a count of failed writes. A write declared idempotent is the server's reviewed promise about its sink; the hint does not implement it.
 
 ## HTTP guard chain
 
 Order of execution for one request; an earlier guard that rejects ends the request:
 
-1. Panic recovery: a panic that unwinds through the HTTP handler before anything was written answers a fixed 500; after the response started, its status stays. The application is told only through its optional callback. Request-time callbacks run on the SDK's own goroutines, outside this recovery. A panic in the call's issuer, its refusal check, a tool handler or while packing its result is recovered at the tool boundary: the call answers the tool's fallback failure text and the application is told through the `recovered` observer. The per-call observers (`started`, `completed`, `pack failed`, `recovered`) and content request handlers and middleware are not recovered: a panic there terminates the process, so they must not panic (or must recover themselves). Registration-time callbacks (`registered`, package admission, content setup) run synchronously in the caller.
+1. Panic recovery: a panic that unwinds through the HTTP handler before anything was written answers a fixed 500; after the response started, its status stays. The application is told only through its optional callback. Request-time callbacks run on the SDK's own goroutines, outside this recovery. A panic in the call's issuer, its refusal checks, a tool handler or while packing its result is recovered at the tool boundary: the call answers the tool's fallback failure text and the application is told through the `recovered` observer. The per-call observers (`started`, `completed`, `pack failed`, `recovered`) and content request handlers and middleware are not recovered: a panic there terminates the process, so they must not panic (or must recover themselves). Registration-time callbacks (`registered`, package admission, content setup) run synchronously in the caller.
 2. Security headers on every response: HSTS, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, a `default-src 'none'; frame-ancestors 'none'` CSP.
 3. Application middleware for the whole mux, then routing.
 4. On an MCP route: application pre-guard hook, write deadline, request body cap (enforced when the body is read: a guard that runs earlier, authentication for one, may answer first, the SDK transport answers 413 when it reads past the cap, while application middleware that reads the body, such as a `Protected` wrapper, sees `*http.MaxBytesError` and chooses its own status), the endpoint's authentication, the per-subject rate limit (shared across `protected` routes; over the limit answers 429 with `Retry-After`), application post-limit hook, the transport.
@@ -63,12 +73,12 @@ Order of execution for one request; an earlier guard that rejects ends the reque
 An observer is trusted application code and must not panic. It runs synchronously on the call's goroutine and cannot change a call's outcome. It sees names, sizes, durations and status, never arguments or results, with two exceptions: a pack failure's cause can quote a result's own encoding error, and a recovered panic's value and stack can hold argument or result data, so treat both as sensitive server-side data (log with care, never return them to a caller).
 
 - `registered`: once per tool registration on each endpoint. A package's tools register all or none, after its admission, in declaration order.
-- `started`: when a call reaches the tool boundary, before token issuance and input validation; carries the raw argument size, the endpoint and the package (empty for a tool the server registered directly).
-- `completed`: exactly once for every started call whose `started` observer returned, after the final result is packed (a recovered panic included); carries duration, output size, whether a result exists, whether it is an error, the endpoint, the package and the issued token the call accepted (never a token promoted from a payload).
+- `started`: when a call reaches the tool boundary, before token issuance and input validation; carries the raw argument size, the endpoint, the package (empty for a tool the server registered directly) and whether the tool is declared read-only.
+- `completed`: exactly once for every started call whose `started` observer returned, after the final result is packed (a recovered panic included); carries duration, output size, whether a result exists, whether it is an error, the endpoint, the package, whether the tool is declared read-only and the issued token the call accepted (never a token promoted from a payload). The read-only flag describes the declaration; it does not prove whether a write committed.
 - `pack failed`: when a result could not be packed into the envelope (a packaged payload's top-level `event_id` included) or the issuer returned an invalid token, with the cause.
-- `recovered`: when the issuer, the refusal check, a tool handler or result packing panicked, with the panic value and stack; the call answers the fallback failure.
+- `recovered`: when the issuer, a refusal check (a write's included), a tool handler or result packing panicked, with the panic value and stack; the call answers the fallback failure.
 
-The issuer and the refusal check are server callbacks that run inside the recovered boundary, after `started`; the observers run outside it.
+The issuer and the refusal checks are server callbacks that run inside the recovered boundary, after `started`; the observers run outside it.
 
 ## Auth0 resource server
 

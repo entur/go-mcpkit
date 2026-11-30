@@ -460,22 +460,30 @@ func TestCallbacksOutsideRecovery(t *testing.T) {
 		{"pack failed observer", Observer{PackFailed: func(context.Context, PackFailure) { panic("observer") }}, big, nil},
 		{"validation hook", Observer{}, ok, func([]byte) { panic("assertion") }},
 	} {
-		var completed int
-		var recovered bool
-		tc.obs.Completed = func(context.Context, Completion) { completed++ }
-		tc.obs.Recovered = func(context.Context, Recovery) { recovered = true }
-		ep := endpoint(t, New(Options{Observer: tc.obs}), ProfileDefault, nil)
-		h := ep.handler(&callee{name: "t", schema: mustResolve(t), policy: policy, failures: failures, invoke: tc.invoke, check: tc.check})
-		func() {
-			defer func() {
-				if recover() == nil {
-					t.Errorf("%s: panic was recovered", tc.name)
-				}
+		// A write's two authorization checks join the recovered boundary; the
+		// observers and the hook stay outside it, as for a read.
+		for _, write := range []bool{false, true} {
+			var completed, authorized int
+			var recovered, readOnly bool
+			tc.obs.Completed = func(_ context.Context, c Completion) { completed, readOnly = completed+1, c.ReadOnly }
+			tc.obs.Recovered = func(context.Context, Recovery) { recovered = true }
+			ep := endpoint(t, New(Options{Observer: tc.obs}), ProfileDefault, nil)
+			c := &callee{name: "t", schema: mustResolve(t), policy: policy, failures: failures, invoke: tc.invoke, check: tc.check}
+			if write {
+				c.write, c.writeAuth = true, func(context.Context, string) error { authorized++; return nil }
+			}
+			h := ep.handler(c)
+			func() {
+				defer func() {
+					if recover() == nil {
+						t.Errorf("%s/write=%t: panic was recovered", tc.name, write)
+					}
+				}()
+				_, _ = h(context.Background(), &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Arguments: json.RawMessage(`{}`)}})
 			}()
-			_, _ = h(context.Background(), &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Arguments: json.RawMessage(`{}`)}})
-		}()
-		if completed != 1 || recovered {
-			t.Errorf("%s: completed=%d recovered=%v", tc.name, completed, recovered)
+			if completed != 1 || recovered || readOnly == write || authorized != map[bool]int{true: 1}[write] {
+				t.Errorf("%s/write=%t: completed=%d recovered=%v readOnly=%v authorized=%d", tc.name, write, completed, recovered, readOnly, authorized)
+			}
 		}
 	}
 }
