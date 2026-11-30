@@ -74,7 +74,7 @@ func frozenSummaries(ordered []Summary) ([]Summary, error) {
 	seen := map[id]bool{}
 	for i, s := range ordered {
 		switch {
-		case s.Class == nil || !reflect.TypeOf(s.Class).Comparable():
+		case s.Class == nil || !reflect.ValueOf(s.Class).Comparable():
 			return nil, fmt.Errorf("failure summary %d has no comparable class", i)
 		case !fixedText(s.Text):
 			return nil, fmt.Errorf("failure summary %d has no usable text", i)

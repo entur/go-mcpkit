@@ -201,6 +201,9 @@ func TestToolRegistrationRefusals(t *testing.T) {
 		{"policy", func(r *ReadTool[in, out]) { r.Output.MaxStringBytes = 0 }, "budgets"},
 		{"no fallback", func(r *ReadTool[in, out]) { r.Failures.Fallback = "" }, "fallback"},
 		{"nil class", func(r *ReadTool[in, out]) { r.Failures.Ordered = []Summary{{Text: "x"}} }, "comparable class"},
+		{"unhashable class", func(r *ReadTool[in, out]) {
+			r.Failures.Ordered = []Summary{{Class: unhashable{[]string{"x"}}, Text: "x"}}
+		}, "comparable class"},
 		{"blank text", func(r *ReadTool[in, out]) { r.Failures.Ordered = []Summary{{Class: errGone, Text: " "}} }, "usable text"},
 		{"duplicate", func(r *ReadTool[in, out]) {
 			r.Failures.Ordered = []Summary{{Class: errGone, Text: "a"}, {Class: errGone, Text: "b"}}

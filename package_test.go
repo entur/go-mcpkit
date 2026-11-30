@@ -16,6 +16,11 @@ import (
 	"github.com/entur/go-mcpkit/mcpkittest/trust"
 )
 
+// unhashable is an error type of comparable type whose values may not be.
+type unhashable struct{ detail any }
+
+func (unhashable) Error() string { return "unhashable" }
+
 type pout struct {
 	Echo string `json:"echo"`
 }
@@ -114,6 +119,7 @@ func TestAddPackageRefusals(t *testing.T) {
 		{"second policy", false, func(f *fixture) { f.proj.Output.MaxStringBytes = 0 }, "budgets"},
 		{"second catalog", false, func(f *fixture) { f.proj.Failures.Fallback = "" }, "fallback"},
 		{"keyed host", false, func(f *fixture) { f.host.Failures[0].Key = "k" }, "keyed"},
+		{"unhashable host class", false, func(f *fixture) { f.host.Failures[0].Class = unhashable{[]string{"x"}} }, "comparable class"},
 		{"repeated host", false, func(f *fixture) { f.host.Failures = append(f.host.Failures, f.host.Failures[0]) }, "repeats"},
 		{"blank host fallback", false, func(f *fixture) { f.host.Fallback = " " }, "host fallback"},
 		{"module marker", false, func(f *fixture) { f.proj.Failures.Ordered[1].Text = "gone [event_id: x]" }, "reserved"},
