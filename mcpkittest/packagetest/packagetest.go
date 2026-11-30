@@ -120,12 +120,13 @@ func run(t testing.TB, makePackage func(testing.TB) mcpkit.Package, cases []Case
 		name    string
 		profile mcpkit.Profile
 	}{{"default", mcpkit.ProfileDefault}, {"m365", mcpkit.ProfileM365}}
-	var tools []string
+	var catalogs [][]string // each endpoint's admitted tool names, in profile order
 	host := mcpkit.HostPolicy{AllowWrites: writes, Admit: func(_ mcpkit.PackageInfo, infos []mcpkit.ToolInfo) error {
-		tools = tools[:0]
+		var tools []string
 		for _, info := range infos {
 			tools = append(tools, info.Name)
 		}
+		catalogs = append(catalogs, tools)
 		return nil
 	}}
 	b := mcpkit.New(mcpkit.Options{EventID: func(context.Context, mcpkit.Start) (string, error) { return EventID, nil }})
@@ -158,6 +159,10 @@ func run(t testing.TB, makePackage func(testing.TB) mcpkit.Package, cases []Case
 			return []error{err}
 		}
 		routes = append(routes, mcpkit.Route{Path: "/" + pr.name, Endpoint: ep})
+	}
+	tools, err := sameCatalog(catalogs, profiles[0].name, profiles[1].name)
+	if err != nil {
+		return []error{err}
 	}
 	if errs := coverage(tools, cases); errs != nil {
 		return errs
@@ -278,6 +283,17 @@ func rpc(ctx context.Context, client *http.Client, path, method string, params a
 		return nil, fmt.Errorf("%s: %s", method, msg.Error.Message)
 	}
 	return msg.Result, nil
+}
+
+// sameCatalog returns the one catalog both endpoints admitted, or an error
+// when a package factory returned different tools for the two profiles:
+// cases, coverage and schema checks apply to one catalog.
+func sameCatalog(catalogs [][]string, first, second string) ([]string, error) {
+	a, b := slices.Sorted(slices.Values(catalogs[0])), slices.Sorted(slices.Values(catalogs[1]))
+	if !slices.Equal(a, b) {
+		return nil, fmt.Errorf("the package admitted tools %q on %s but %q on %s; a package factory must return the same tools for every profile", a, first, b, second)
+	}
+	return catalogs[0], nil
 }
 
 // coverage requires a successful case for every tool and no case for an

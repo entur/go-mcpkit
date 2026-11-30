@@ -213,3 +213,50 @@ func TestCheckWrites(t *testing.T) {
 		t.Errorf("uncovered write: %v", errs)
 	}
 }
+
+// receipt is a write's payload in the catalog tests.
+type receipt struct {
+	Status string `json:"status"`
+}
+
+func receiptWrite(name string) mcpkit.Tool {
+	return mcpkit.Write(mcpkit.WriteTool[struct{}, receipt]{Tool: &mcp.Tool{Name: name, Title: name},
+		Output: output.Policy{MaxEnvelopeBytes: 1024, MaxStringBytes: 128}, Failures: mcpkit.Failures{Fallback: "The outcome is unknown."},
+		Handle: func(context.Context, *mcp.CallToolRequest, struct{}) (receipt, error) {
+			return receipt{Status: "received"}, nil
+		}})
+}
+
+// TestCheckWritesCatalog: a factory must return the same tools for every
+// profile, and every tool of that one catalog needs a successful case.
+func TestCheckWritesCatalog(t *testing.T) {
+	factory := func(extraOn int) func(testing.TB) mcpkit.Package {
+		calls := 0
+		return func(testing.TB) mcpkit.Package {
+			calls++
+			p := mcpkit.Package{Name: "receipts", Owner: mcpkit.Owner{Team: "Receipts", Contact: "receipts@example.com"}, Tools: []mcpkit.Tool{receiptWrite("covered")}}
+			if extraOn == 0 || extraOn == calls {
+				p.Tools = append(p.Tools, receiptWrite("uncovered"))
+			}
+			return p
+		}
+	}
+	cases := []Case{{Tool: "covered"}}
+	for _, tc := range []struct {
+		name    string
+		extraOn int // the factory call that adds "uncovered"; 0 for every call
+		want    string
+	}{
+		{"extra write only on the first endpoint", 1, `the package admitted tools ["covered" "uncovered"] on default but ["covered"] on m365; a package factory must return the same tools for every profile`},
+		{"extra write only on the second endpoint", 2, `the package admitted tools ["covered"] on default but ["covered" "uncovered"] on m365; a package factory must return the same tools for every profile`},
+		{"the same uncovered write on both", 0, `tool "uncovered" has no successful case`},
+	} {
+		var got []string
+		for _, err := range run(t, factory(tc.extraOn), cases, true) {
+			got = append(got, err.Error())
+		}
+		if strings.Join(got, "|") != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
