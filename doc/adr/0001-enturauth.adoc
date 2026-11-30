@@ -9,17 +9,16 @@ of this record passes.
 
 == Context
 
-Entur's MCP servers that are not tied to Google identity authenticate users
-through Entur's Auth0 tenants. An MCP host (Claude Code, Codex, VS Code and
+An MCP server built on this kit can authenticate users through an Entur Auth0
+tenant. An MCP host (Claude Code, Codex, VS Code and
 others) logs the user in at Auth0 with a pre-registered public client,
 authorization code, PKCE S256 and the RFC 8707 `resource` parameter. It then
 sends the access token as a bearer. The server only has to validate that token
 and publish RFC 9728 protected-resource metadata. Auth0 handles login, consent
 and token issuance. Dynamic client registration is off on the tenants.
 
-The first consumer is a partner-facing server: tenant `partner`, any partner
-organisation, one scope, one-hour tokens refreshed with rotation, no machine
-clients. The design was reached by two independent proposals (one Claude, one
+The supported profile is one tenant, any organisation, one scope, one-hour
+tokens refreshed with rotation, and no machine clients. The design was reached by two independent proposals (one Claude, one
 Codex), a critique round with concrete failure scenarios, and a lead decision on
 the three points that were still open.
 
@@ -266,12 +265,12 @@ diagnostic, not the protection.
 
 The following are not in v0.2.0, each with the reason:
 
-* The `Authorizer`/`Requirement` seam (Permission Store): one scope and
-  admission are enough for now.
-* `Employees()`: no signed proof of employment has been settled.
-  `organisationID = 1` alone does not prove it.
-* The `Internal`, `Traveller` and `Person` tenants, machine clients and end
-  customers: no consumer yet.
+* Fine-grained authorization beyond required scopes and admission: one scope
+  and admission are enough for now.
+* Checking that a caller is an employee: an organisation claim alone does not
+  prove it, and no other signed proof is supported.
+* Tenants other than `Partner`, machine clients and end customers: no consumer
+  yet.
 * The Auth0-profile dialect (`azp`, `typ: JWT`): RFC 9068 for every new API.
   A legacy profile would be a separately reviewed policy, never a fallback.
 * PS256 and other algorithms.
