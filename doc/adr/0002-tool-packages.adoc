@@ -205,7 +205,9 @@ It serves them through `Handler` over an in-memory `RoundTripper` (no socket).
 * Envelope results, including a projected payload with `isError: true`: it
   validates each one, on both profiles, against the schema the default endpoint
   published, and checks that the text JSON and the structured content are the
-  same envelope, with no suffix.
+  same envelope, with no suffix. Schema validation uses float64 numbers like
+  JavaScript clients and does not distinguish integers beyond 2^53; the text
+  and structured envelopes are compared separately without that rounding.
 * Literal failures: it requires `isError: true`, one text item and no structured
   content. It requires the exact suffix only when a token was accepted, and
   otherwise the bare literal. The runner's test issuer supplies a token for

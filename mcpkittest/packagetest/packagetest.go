@@ -1,8 +1,10 @@
 // Package packagetest checks a module's mcpkit.Package the way a host serves
 // it: registered with AddPackage on a default and a ProfileM365 endpoint of
 // one builder, with an issuer that gives every call EventID, and called
-// through mcpkit's Handler over an in-memory transport, with no socket. It
-// reads raw JSON-RPC responses, so every number is checked exactly.
+// through mcpkit's Handler over an in-memory transport, with no socket.
+// Schema validation uses float64 numbers like JavaScript clients and does not
+// distinguish integers beyond 2^53; the text and structured envelopes are
+// compared separately, from the raw responses, without that rounding.
 // Import it only from _test.go files.
 package packagetest
 
@@ -227,8 +229,8 @@ func coverage(tools []string, cases []Case) []error {
 	return errs
 }
 
-// verify checks one raw tools/call result against the wire contract, with
-// every number compared exactly.
+// verify checks one raw tools/call result against the wire contract. The
+// text and structured envelopes are compared with exact numbers.
 func verify(raw json.RawMessage, wantError bool, check func([]byte) error) error {
 	var res struct {
 		Content           []textItem      `json:"content"`

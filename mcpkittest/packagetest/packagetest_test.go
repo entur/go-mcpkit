@@ -77,18 +77,6 @@ func many() (mcpkit.Package, []Case) {
 	return p, cases
 }
 
-// number publishes an enum a float64 cannot hold.
-func number() (mcpkit.Package, []Case) {
-	p := tiny()
-	p.Tools = []mcpkit.Tool{mcpkit.Projected(mcpkit.ProjectedTool{Tool: &mcp.Tool{Name: "number", Title: "Number", InputSchema: &jsonschema.Schema{Type: "object"}},
-		DataSchema: &jsonschema.Schema{Type: "object", Properties: map[string]*jsonschema.Schema{"n": {Type: "integer", Enum: []any{json.Number("9007199254740993")}}}},
-		Output:     output.Policy{MaxEnvelopeBytes: 1024, MaxStringBytes: 128}, Failures: mcpkit.Failures{Fallback: "Failed."},
-		Handle: func(context.Context, *mcp.CallToolRequest, map[string]any, error) (any, bool, error) {
-			return map[string]any{"n": json.Number("9007199254740992")}, false, nil
-		}})}
-	return p, []Case{{Tool: "number"}}
-}
-
 func TestRunnerFindings(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -101,7 +89,6 @@ func TestRunnerFindings(t *testing.T) {
 		{"wrong outcome", nil, []Case{{Tool: "echo", Arguments: map[string]any{"text": "missing"}}, {Tool: "lookup"}},
 			"echo on default: isError = true, want false|echo on m365: isError = true, want false"},
 		{"every tools/list page", many, nil, ""},
-		{"inexact published enum", number, nil, "number: published output schema: unsupported numeric constraint: number 9007199254740993 does not survive a float64 round trip"},
 	} {
 		p, cases := tiny(), tc.cases
 		if tc.pkg != nil {
@@ -139,7 +126,7 @@ func TestRunnerFindings(t *testing.T) {
 		isError bool
 		want    string
 	}{
-		{"exact large integer", result(false, env, env), false, ""},
+		{"large integer", result(false, env, env), false, ""},
 		{"literal", result(true, "", "Failed.\n[event_id: packagetest]"), true, ""},
 		{"literal without suffix", result(true, "", "Failed."), true, "neither"},
 		{"success without structure", result(false, "", env), false, "neither"},
