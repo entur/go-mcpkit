@@ -89,7 +89,7 @@ func main() {
 
 ## Protected HTTP with Auth0
 
-An MCP host logs the user in at Auth0 and sends the access token as a bearer; `enturauth` validates it on every request and publishes the protected-resource metadata. Login, consent and token issuance stay at Auth0. The behaviour is in [doc/contract.md](doc/contract.md#auth0-resource-server), the decision in [ADR 0001](doc/adr/0001-enturauth.adoc).
+An MCP host logs the user in at Auth0 and sends the access token as a bearer; `enturauth` validates it on every request and publishes the protected-resource metadata. Login, consent and token issuance stay at Auth0. The behaviour is in [doc/contract.md](doc/contract.md#auth0-resource-server), the decision in [ADR 0001](doc/adr/0001-enturauth.adoc). The Auth0 API and application settings, the callback URLs for each MCP host and how to verify a setup are in [doc/auth0-setup.md](doc/auth0-setup.md).
 
 ```go
 // ctx is the server's lifetime: the signing keys stay fresh until it ends.
