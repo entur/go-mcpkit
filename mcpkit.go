@@ -33,11 +33,22 @@ type Options struct {
 	// Observer receives tool events for every endpoint. Its zero value
 	// observes nothing.
 	Observer Observer
+	// EventID, when set, issues each call's correlation token, for direct
+	// and packaged tools alike. It runs inside the call's recovered boundary,
+	// after Started and before authorization, input validation or module
+	// code. ("", nil) issues no token for this call; a direct tool then packs
+	// exactly as without an issuer. An error, a panic or a token outside
+	// [A-Za-z0-9._~-]{1,128} fails the call with its fallback text. An
+	// accepted token is the result envelope's event_id and ends every literal
+	// failure of the call as "\n[event_id: TOKEN]". With an issuer, no
+	// failure literal may contain "[event_id:".
+	EventID func(context.Context, Start) (string, error)
 }
 
 // Builder holds the endpoints of one process.
 type Builder struct {
 	observer  Observer
+	eventID   func(context.Context, Start) (string, error)
 	once      sync.Once
 	mu        sync.Mutex
 	endpoints []*Endpoint
@@ -46,7 +57,7 @@ type Builder struct {
 }
 
 // New returns an empty Builder.
-func New(opts Options) *Builder { return &Builder{observer: opts.Observer} }
+func New(opts Options) *Builder { return &Builder{observer: opts.Observer, eventID: opts.EventID} }
 
 // Profile is a descriptor compatibility profile. It changes how tool
 // descriptors are published, never results, authorization or content.
@@ -76,7 +87,7 @@ type EndpointOptions struct {
 }
 
 // Endpoint is one MCP server: an SDK server the kit constructs and never
-// exposes, and the names of the tools registered on it.
+// exposes, and the names of the tools and packages registered on it.
 type Endpoint struct {
 	b          *Builder
 	name       string
@@ -87,6 +98,7 @@ type Endpoint struct {
 	contentOpt ContentOptions
 	server     *mcp.Server
 	tools      []string
+	packages   []string
 	filtered   bool
 }
 

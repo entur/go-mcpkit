@@ -2,6 +2,8 @@ package mcpkit_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -140,4 +142,91 @@ func Example_multipleEndpoints() {
 	// public public-read-only
 	// m365 public-read-only
 	// true true
+}
+
+// stopNames is a dependency the host builds and a module's tools read.
+type stopNames map[string]string
+
+type stopIn struct {
+	ID string `json:"id" jsonschema:"the stop id"`
+}
+
+type stopOut struct {
+	Name string `json:"name"`
+}
+
+var errNoStop = errors.New("no such stop")
+
+// stopTools is a module's factory. It declares its tools and owner, and
+// never receives an endpoint, a builder or host configuration.
+func stopTools(names stopNames) mcpkit.Package {
+	return mcpkit.Package{Name: "stops", Owner: mcpkit.Owner{Team: "Stops", Contact: "stops@example.com"}, Tools: []mcpkit.Tool{
+		mcpkit.Read(mcpkit.ReadTool[stopIn, stopOut]{
+			Tool:     &mcp.Tool{Name: "stop_name", Title: "Stop name", Description: "Names a public-transport stop by its id."},
+			Output:   output.Policy{MaxEnvelopeBytes: 4 * output.KiB, MaxStringBytes: 512},
+			Failures: mcpkit.Failures{Fallback: "The lookup failed.", Ordered: []mcpkit.Summary{{Class: errNoStop, Text: "No such stop."}}},
+			Handle: func(_ context.Context, _ *mcp.CallToolRequest, in stopIn) (stopOut, error) {
+				name, ok := names[in.ID]
+				if !ok {
+					return stopOut{}, errNoStop
+				}
+				return stopOut{Name: name}, nil
+			},
+		}).WithShortDescription("Names a stop."),
+	}}
+}
+
+// callTool posts one tools/call and returns its result's text.
+func callTool(h http.Handler, tool, args string) string {
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + tool + `","arguments":` + args + `}}`
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var resp struct {
+		Result struct{ Content []struct{ Text string } }
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil || len(resp.Result.Content) != 1 {
+		return fmt.Sprint(rec.Code, err)
+	}
+	return resp.Result.Content[0].Text
+}
+
+// A host admits a module's tool package on its endpoint: it builds the
+// module's dependencies, issues each call's correlation token, reviews the
+// tools before any registers, and owns refusals and failure wording.
+func Example_toolPackage() {
+	b := mcpkit.New(mcpkit.Options{EventID: func(context.Context, mcpkit.Start) (string, error) { return "evt-1", nil }})
+	ep := newEndpoint(b, "stops", mcpkit.PublicReadOnly("open stop data"), mcpkit.ProfileDefault)
+	err := ep.AddPackage(stopTools(stopNames{"1": "Central"}), mcpkit.HostPolicy{
+		Admit: func(p mcpkit.PackageInfo, tools []mcpkit.ToolInfo) error {
+			for _, t := range tools {
+				if t.Output.MaxEnvelopeBytes > 8*output.KiB {
+					return fmt.Errorf("%s: output budget too large", t.Name)
+				}
+				fmt.Println("admitting", t.Name, "from", p.Owner.Team)
+			}
+			return nil
+		},
+		Authorize: func(context.Context, string) error { return nil },
+		Failures:  []mcpkit.Summary{{Class: output.ErrInvalidArgument, Text: "Give a stop id."}},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	h, err := b.Handler(mcpkit.HTTPOptions{Routes: []mcpkit.Route{{Path: "/mcp", Endpoint: ep}}, BodyBytes: 64 * output.KiB, WriteDeadline: time.Minute})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(callTool(h, "stop_name", `{"id":"1"}`))
+	fmt.Println(callTool(h, "stop_name", `{"id":"2"}`))
+	fmt.Println(callTool(h, "stop_name", `{}`))
+	// Output:
+	// admitting stop_name from Stops
+	// {"schema_version":2,"event_id":"evt-1","untrusted_data":{"name":"Central"}}
+	// No such stop.
+	// [event_id: evt-1]
+	// Give a stop id.
+	// [event_id: evt-1]
 }

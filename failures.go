@@ -55,24 +55,55 @@ func (f Failures) frozen() (Failures, error) {
 	if !fixedText(f.Fallback) {
 		return Failures{}, errors.New("failure catalog has no usable fallback")
 	}
+	ordered, err := frozenSummaries(f.Ordered)
+	if err != nil {
+		return Failures{}, err
+	}
+	f.Ordered = ordered
+	return f, nil
+}
+
+// frozenSummaries copies ordered, then validates the copy: comparable
+// classes, usable texts and no repeated class and key.
+func frozenSummaries(ordered []Summary) ([]Summary, error) {
+	ordered = slices.Clone(ordered)
 	type id struct {
 		class error
 		key   string
 	}
 	seen := map[id]bool{}
-	for i, s := range f.Ordered {
+	for i, s := range ordered {
 		switch {
 		case s.Class == nil || !reflect.TypeOf(s.Class).Comparable():
-			return Failures{}, fmt.Errorf("failure summary %d has no comparable class", i)
+			return nil, fmt.Errorf("failure summary %d has no comparable class", i)
 		case !fixedText(s.Text):
-			return Failures{}, fmt.Errorf("failure summary %d has no usable text", i)
+			return nil, fmt.Errorf("failure summary %d has no usable text", i)
 		case seen[id{s.Class, s.Key}]:
-			return Failures{}, fmt.Errorf("failure summary %d repeats class %q with key %q", i, s.Class, s.Key)
+			return nil, fmt.Errorf("failure summary %d repeats class %q with key %q", i, s.Class, s.Key)
 		}
 		seen[id{s.Class, s.Key}] = true
 	}
-	f.Ordered = slices.Clone(f.Ordered)
-	return f, nil
+	return ordered, nil
+}
+
+// marker opens the failure suffix of a call with an issued token.
+const marker = "[event_id:"
+
+var errMarker = errors.New("a failure text contains the reserved " + marker + " marker")
+
+// marked reports whether any literal of f contains the reserved marker.
+func (f Failures) marked() bool {
+	return strings.Contains(f.Fallback, marker) || slices.ContainsFunc(f.Ordered, func(s Summary) bool { return strings.Contains(s.Text, marker) })
+}
+
+// lookup returns the text of the first unkeyed summary err matches.
+func lookup(ordered []Summary, err error) (string, bool) {
+	for _, s := range ordered {
+		if errors.Is(err, s.Class) {
+			return s.Text, true
+		}
+	}
+	return "", false
 }
 
 func fixedText(s string) bool { return strings.TrimSpace(s) != "" && utf8.ValidString(s) }

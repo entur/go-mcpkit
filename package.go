@@ -1,0 +1,240 @@
+package mcpkit
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/entur/go-mcpkit/output"
+)
+
+// Owner is who maintains a package.
+type Owner struct{ Team, Contact string }
+
+// PackageInfo is a package's fixed provenance. It is zero for a direct tool.
+type PackageInfo struct {
+	Name  string
+	Owner Owner
+}
+
+// Package is the tools a module ships, declared by a factory that takes the
+// dependencies the host built. A module never receives an endpoint: the host
+// registers its package with AddPackage, once per endpoint.
+type Package struct {
+	// Name matches [a-z][a-z0-9._-]{0,63} and is unique on an endpoint.
+	Name string
+	// Owner.Team (at most 128 bytes) and Owner.Contact (at most 256) are
+	// non-blank single-line text with no leading or trailing space.
+	Owner Owner
+	Tools []Tool
+}
+
+// Tool is one tool of a package, built only by Read or Projected; the zero
+// Tool is refused.
+type Tool struct {
+	prepare func(*Endpoint, *packaged) (*prepared, error)
+	short   *string
+}
+
+// Read declares a typed tool. Its payload must not declare a top-level
+// event_id: the envelope's event_id is the host's.
+func Read[I, O any](t ReadTool[I, O]) Tool {
+	return Tool{prepare: func(ep *Endpoint, pk *packaged) (*prepared, error) { return prepareRead(ep, t, pk) }}
+}
+
+// Projected declares a projected tool. Its DataSchema must not declare a
+// top-level event_id: the envelope's event_id is the host's.
+func Projected(t ProjectedTool) Tool {
+	return Tool{prepare: func(ep *Endpoint, pk *packaged) (*prepared, error) { return prepareProjected(ep, t, pk) }}
+}
+
+// WithShortDescription returns a copy that uses text on a ProfileM365
+// endpoint. Text is never truncated: a ProfileM365 endpoint refuses a tool
+// whose effective description exceeds 1,024 Unicode code points, and text
+// itself is refused on every profile when it is blank or that long.
+func (t Tool) WithShortDescription(text string) Tool {
+	t.short = &text
+	return t
+}
+
+// ToolInfo is what the host admits: the final wording for this endpoint and
+// the output budget.
+type ToolInfo struct {
+	Name, Title, Description string
+	Output                   output.Policy
+}
+
+// HostPolicy is the host's policy for one package on one endpoint. Every
+// field is optional.
+type HostPolicy struct {
+	// Admit sees the package and detached copies of every prepared tool
+	// before any registers. An error refuses the whole package. It must not
+	// register tools or serve.
+	Admit func(PackageInfo, []ToolInfo) error
+	// Authorize runs for every call after event issuance and before input
+	// validation or module code. An error refuses the call with the text of
+	// the first host summary it matches, or the effective fallback; module
+	// text never answers it.
+	Authorize func(ctx context.Context, tool string) error
+	// Failures are searched before the module's catalog. Unkeyed only.
+	Failures []Summary
+	// Fallback, when non-empty, replaces the module's fallback.
+	Fallback string
+}
+
+// packaged is a package's host policy, frozen for one AddPackage call.
+type packaged struct {
+	info      PackageInfo
+	authorize func(context.Context, string) error
+	host      []Summary
+	fallback  string
+}
+
+// apply gives c the package's provenance and host policy, and the effective
+// fallback: the host's when set, otherwise the module's.
+func (pk *packaged) apply(c *callee) {
+	c.info, c.authorize, c.host = pk.info, pk.authorize, pk.host
+	c.failures.Fallback = cmp.Or(pk.fallback, c.failures.Fallback)
+}
+
+const (
+	// maxDescription bounds a ProfileM365 tool description, in code points.
+	maxDescription = 1024
+	// maxTeam and maxContact bound an Owner, in bytes.
+	maxTeam, maxContact = 128, 256
+)
+
+// AddPackage prepares every tool of p for ep, lets h.Admit refuse them, then
+// registers them all or none: an error leaves the endpoint's tools, its SDK
+// tool list and the Registered observations unchanged. Registering on another
+// endpoint is another call.
+func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error {
+	fail := func(format string, args ...any) error {
+		return fmt.Errorf("mcpkit: package %q: %s", p.Name, fmt.Sprintf(format, args...))
+	}
+	tools := slices.Clone(p.Tools)
+	switch {
+	case !packageName(p.Name):
+		return fail("name must match [a-z][a-z0-9._-]{0,63}")
+	case !ownerText(p.Owner.Team, maxTeam) || !ownerText(p.Owner.Contact, maxContact):
+		return fail("owner team and contact must be non-blank single-line text of at most 128 and 256 bytes, without surrounding space")
+	case len(tools) == 0:
+		return fail("no tools")
+	case h.Fallback != "" && !fixedText(h.Fallback):
+		return fail("host fallback is not usable text")
+	}
+	for i, s := range h.Failures {
+		if s.Key != "" {
+			return fail("host failure summary %d is keyed", i)
+		}
+	}
+	host, err := frozenSummaries(h.Failures)
+	if err != nil {
+		return fail("host %v", err)
+	}
+	if ep.b.eventID != nil && (Failures{Fallback: h.Fallback, Ordered: host}).marked() {
+		return fail("host %v", errMarker)
+	}
+	pk := &packaged{info: PackageInfo{Name: p.Name, Owner: p.Owner}, authorize: h.Authorize, host: host, fallback: h.Fallback}
+
+	batch := make([]*prepared, 0, len(tools))
+	infos := make([]ToolInfo, 0, len(tools))
+	for i, t := range tools {
+		if t.prepare == nil {
+			return fail("tool %d is zero; build it with Read or Projected", i)
+		}
+		x, err := t.prepare(ep, pk)
+		if err != nil {
+			return err
+		}
+		d := x.desc
+		if t.short != nil && (!fixedText(*t.short) || utf8.RuneCountInString(*t.short) > maxDescription) {
+			return toolError(d, errors.New("the short description is blank or longer than 1,024 code points"))
+		}
+		if ep.profile == ProfileM365 {
+			if t.short != nil {
+				d.Description = *t.short
+			}
+			if utf8.RuneCountInString(d.Description) > maxDescription {
+				return toolError(d, errors.New("the description is longer than 1,024 code points; give a short description"))
+			}
+		}
+		if err := checkPackagedTool(d); err != nil {
+			return toolError(d, err)
+		}
+		if slices.ContainsFunc(batch, func(o *prepared) bool { return o.desc.Name == d.Name }) {
+			return toolError(d, errors.New("declared twice in the package"))
+		}
+		batch = append(batch, x)
+		infos = append(infos, ToolInfo{Name: d.Name, Title: d.Title, Description: d.Description, Output: x.policy})
+	}
+	if h.Admit != nil {
+		if err := h.Admit(pk.info, infos); err != nil {
+			return fmt.Errorf("mcpkit: package %q: not admitted: %w", p.Name, err)
+		}
+	}
+	return ep.commit(p.Name, batch...)
+}
+
+// checkPackagedTool applies the rules a packaged tool adds to a direct one:
+// a name of [A-Za-z0-9_.-]{1,128} and no x-mcp-header key anywhere in its
+// frozen input schema, since the SDK panics on header annotations it
+// rejects.
+func checkPackagedTool(d *mcp.Tool) error {
+	if len(d.Name) > 128 || strings.ContainsFunc(d.Name, func(r rune) bool { return !nameRune(r) && r != '_' && r != '.' && r != '-' }) {
+		return errors.New("a packaged tool name must match [A-Za-z0-9_.-]{1,128}")
+	}
+	raw, err := json.Marshal(d.InputSchema)
+	if err != nil {
+		return err
+	}
+	var tree any
+	if err := json.Unmarshal(raw, &tree); err != nil {
+		return err
+	}
+	if hasKey(tree, "x-mcp-header") {
+		return errors.New("x-mcp-header is not supported in a packaged input schema")
+	}
+	return nil
+}
+
+func hasKey(v any, key string) bool {
+	switch v := v.(type) {
+	case map[string]any:
+		for k, child := range v {
+			if k == key || hasKey(child, key) {
+				return true
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(v, func(child any) bool { return hasKey(child, key) })
+	}
+	return false
+}
+
+func nameRune(r rune) bool {
+	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9'
+}
+
+// packageName reports whether s matches [a-z][a-z0-9._-]{0,63}.
+func packageName(s string) bool {
+	return len(s) > 0 && len(s) <= 64 && 'a' <= s[0] && s[0] <= 'z' &&
+		!strings.ContainsFunc(s, func(r rune) bool {
+			return !('a' <= r && r <= 'z' || '0' <= r && r <= '9' || strings.ContainsRune("._-", r))
+		})
+}
+
+// ownerText reports whether s is non-blank valid UTF-8 of at most max bytes,
+// with no control or format character and no surrounding space.
+func ownerText(s string, max int) bool {
+	return fixedText(s) && len(s) <= max && strings.TrimSpace(s) == s &&
+		!strings.ContainsFunc(s, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) })
+}

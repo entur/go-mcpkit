@@ -15,22 +15,26 @@ type Observer struct {
 	// Registered fires once per registration, on each endpoint a tool is
 	// registered on.
 	Registered func(tool string)
-	// Started fires when a call reaches the tool boundary, before its input
-	// is validated.
+	// Started fires when a call reaches the tool boundary, before its token
+	// is issued and its input validated.
 	Started func(context.Context, Start)
 	// Completed fires exactly once per call that Started, after the final
 	// result is packed, a recovered panic included.
 	Completed func(context.Context, Completion)
-	// PackFailed fires when a result could not be packed into the envelope.
+	// PackFailed fires when a result could not be packed into the envelope,
+	// or the issuer returned an invalid token.
 	PackFailed func(context.Context, PackFailure)
-	// Recovered fires when a handler or result packing panicked; the call
-	// then answers the tool's fallback failure text.
+	// Recovered fires when the issuer, Authorize, a handler or result
+	// packing panicked; the call then answers the effective fallback text.
 	Recovered func(context.Context, Recovery)
 }
 
 // Start describes a call as it reaches the boundary.
 type Start struct {
 	Tool string
+	// Endpoint names the endpoint; Package is zero for a direct tool.
+	Endpoint string
+	Package  PackageInfo
 	// InputBytes is the length of the raw arguments JSON; HasInput is false
 	// when the request carried no parameters.
 	InputBytes int
@@ -39,7 +43,13 @@ type Start struct {
 
 // Completion describes a finished call.
 type Completion struct {
-	Tool     string
+	Tool string
+	// Endpoint names the endpoint; Package is zero for a direct tool.
+	Endpoint string
+	Package  PackageInfo
+	// EventID is the token Options.EventID issued and the call accepted,
+	// never one a payload carried.
+	EventID  string
 	Duration time.Duration
 	// OutputBytes is the length of the result's single text content: the
 	// envelope or the failure text. HasOutput reports whether a result was
@@ -50,9 +60,9 @@ type Completion struct {
 	IsError     bool
 }
 
-// PackFailure describes a result that could not be packed. Err is the
-// envelope error; Marshal is true when the envelope itself failed to encode,
-// and Err is then that encoding error.
+// PackFailure describes a result that could not be packed, or an invalid
+// issued token. Err is the cause. Marshal is never set: the envelope is
+// encoded once, while it is measured, and a failure there is in Err.
 type PackFailure struct {
 	Tool    string
 	Err     error
