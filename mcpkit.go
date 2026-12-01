@@ -1,7 +1,11 @@
-// Package mcpkit assembles read-only MCP servers whose tool results all cross
-// one trust boundary. Every tool is registered through a single core that
+// Package mcpkit assembles MCP servers whose tool results all cross one
+// trust boundary. Every tool is registered through a single core that
 // validates its input, renders only failure text frozen at registration and
 // wraps results in the schema-v2 envelope of package output.
+//
+// Tools are read-only by default. An additive write (WriteTool) is served
+// only on purpose: on a Protected endpoint with a WritePolicy, and, for a
+// package, with HostPolicy.AllowWrites. Its annotations say so truthfully.
 //
 // A Builder holds endpoints. Each endpoint has an access posture, its own
 // implementation metadata and instructions, and a locked SDK configuration:
@@ -84,6 +88,23 @@ type EndpointOptions struct {
 	// Content adds prompts, resources and completions; nil serves tools
 	// only. Not supported with ProfileM365.
 	Content Content
+	// Writes, when set, lets write tools register on the endpoint. It is
+	// accepted only on a Protected endpoint and needs Authorize. Nil, the
+	// default, refuses every write, direct or packaged.
+	Writes *WritePolicy
+}
+
+// WritePolicy is an endpoint's consent to serve write tools. The endpoint
+// keeps a copy.
+type WritePolicy struct {
+	// Authorize runs for every write call on the endpoint, after event
+	// issuance and before a package's Authorize, input validation or module
+	// code. It is required. An error refuses the call: a packaged write
+	// answers with the first host summary it matches, or the effective
+	// fallback, never module text; a direct write with its own catalog.
+	// Authentication says who calls; Authorize decides whether that caller
+	// may write. Model arguments and descriptor hints are never approval.
+	Authorize func(ctx context.Context, tool string) error
 }
 
 // Endpoint is one MCP server: an SDK server the kit constructs and never
@@ -100,6 +121,7 @@ type Endpoint struct {
 	tools      []string
 	packages   []string
 	filtered   bool
+	writes     func(context.Context, string) error // nil forbids writes
 }
 
 // Endpoint adds an endpoint. name identifies it in Posture.
@@ -119,6 +141,14 @@ func (b *Builder) Endpoint(name string, opts EndpointOptions) (*Endpoint, error)
 		return fail("unknown profile")
 	case opts.Content != nil && opts.Profile == ProfileM365:
 		return fail("content is not supported with ProfileM365")
+	case opts.Writes != nil && opts.Writes.Authorize == nil:
+		return fail("a write policy needs Authorize")
+	case opts.Writes != nil && opts.Access.kind != accessProtected:
+		return fail("writes are served only on a Protected endpoint")
+	}
+	var writes func(context.Context, string) error
+	if opts.Writes != nil {
+		writes = opts.Writes.Authorize
 	}
 	so := &mcp.ServerOptions{
 		Instructions: opts.Instructions.text,
@@ -151,7 +181,7 @@ func (b *Builder) Endpoint(name string, opts EndpointOptions) (*Endpoint, error)
 		return fail("duplicate name")
 	}
 	ep := &Endpoint{b: b, name: name, access: opts.Access, profile: opts.Profile, schemaText: opts.SchemaText,
-		content: opts.Content, contentOpt: co, server: mcp.NewServer(&impl, so)}
+		content: opts.Content, contentOpt: co, server: mcp.NewServer(&impl, so), writes: writes}
 	b.endpoints = append(b.endpoints, ep)
 	return ep, nil
 }

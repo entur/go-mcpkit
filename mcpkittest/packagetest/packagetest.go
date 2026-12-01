@@ -2,6 +2,9 @@
 // it: registered with AddPackage on a default and a ProfileM365 endpoint of
 // one builder, with an issuer that gives every call EventID, and called
 // through mcpkit's Handler over an in-memory transport, with no socket.
+// Check serves a read-only package on public endpoints and refuses one that
+// declares a write; CheckWrites serves a package with writes on protected
+// endpoints that a host opted into writes.
 // Schema validation uses float64 numbers like JavaScript clients and does not
 // distinguish integers beyond 2^53; the text and structured envelopes are
 // compared separately, from the raw responses, without that rounding.
@@ -24,8 +27,10 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/time/rate"
 
 	"github.com/entur/go-mcpkit"
+	"github.com/entur/go-mcpkit/httpguard"
 	"github.com/entur/go-mcpkit/mcpkittest"
 )
 
@@ -52,25 +57,76 @@ type Case struct {
 // endpoint published, with its text and structured content the same
 // envelope and EventID at its root; every literal failure must be one text
 // item, with no structured content, ending in the EventID suffix.
+//
+// Check is read-only: it refuses a package that declares a write, which
+// CheckWrites tests instead.
 func Check(t *testing.T, p mcpkit.Package, cases []Case) {
 	t.Helper()
-	for _, err := range run(t, p, cases) {
+	for _, err := range run(t, func(testing.TB) mcpkit.Package { return p }, cases, false) {
 		t.Error(err)
 	}
 }
 
-func run(t testing.TB, p mcpkit.Package, cases []Case) []error {
+// CheckWrites registers a package that declares writes and runs cases, with
+// every check of Check. Its endpoints are Protected, behind a pass-through
+// test authenticator and the subject limiter Handler requires, with an
+// allow-all WritePolicy and HostPolicy.AllowWrites: it proves the package,
+// not the host's authorization, which needs its own tests. makePackage
+// builds a fresh package for each endpoint, so fake sinks are never shared
+// between the two profiles; production persistence never belongs in it.
+func CheckWrites(t *testing.T, makePackage func(testing.TB) mcpkit.Package, cases []Case) {
+	t.Helper()
+	for _, err := range run(t, makePackage, cases, true) {
+		t.Error(err)
+	}
+}
+
+// errProbe ends the probe's registration after admission.
+var errProbe = errors.New("probe")
+
+// declaredWrites returns the writes p declares, read from what AddPackage
+// admits on a throwaway endpoint that would serve them; nothing registers.
+// A package that does not prepare is reported by the run itself.
+func declaredWrites(p mcpkit.Package, rule mcpkit.Instructions) []string {
+	b := mcpkit.New(mcpkit.Options{})
+	ep, err := b.Endpoint("probe", mcpkit.EndpointOptions{Implementation: mcp.Implementation{Name: "packagetest", Version: "0"},
+		Access: mcpkit.Protected(passThrough, "package test probe"), Instructions: rule, Writes: &mcpkit.WritePolicy{Authorize: allow}})
+	if err != nil {
+		return nil
+	}
+	var writes []string
+	_ = ep.AddPackage(p, mcpkit.HostPolicy{AllowWrites: true, Admit: func(_ mcpkit.PackageInfo, infos []mcpkit.ToolInfo) error {
+		for _, info := range infos {
+			if !info.ReadOnly {
+				writes = append(writes, info.Name)
+			}
+		}
+		return errProbe
+	}})
+	return writes
+}
+
+// passThrough is the write runner's test authenticator: it admits every
+// request, as the subject subjectKey names.
+func passThrough(next http.Handler) http.Handler { return next }
+
+func subjectKey(context.Context) (string, bool) { return "packagetest", true }
+
+func allow(context.Context, string) error { return nil }
+
+func run(t testing.TB, makePackage func(testing.TB) mcpkit.Package, cases []Case, writes bool) []error {
 	ctx := t.Context()
 	profiles := [...]struct {
 		name    string
 		profile mcpkit.Profile
 	}{{"default", mcpkit.ProfileDefault}, {"m365", mcpkit.ProfileM365}}
-	var tools []string
-	host := mcpkit.HostPolicy{Admit: func(_ mcpkit.PackageInfo, infos []mcpkit.ToolInfo) error {
-		tools = tools[:0]
+	var catalogs [][]string // each endpoint's admitted tool names, in profile order
+	host := mcpkit.HostPolicy{AllowWrites: writes, Admit: func(_ mcpkit.PackageInfo, infos []mcpkit.ToolInfo) error {
+		var tools []string
 		for _, info := range infos {
 			tools = append(tools, info.Name)
 		}
+		catalogs = append(catalogs, tools)
 		return nil
 	}}
 	b := mcpkit.New(mcpkit.Options{EventID: func(context.Context, mcpkit.Start) (string, error) { return EventID, nil }})
@@ -78,22 +134,41 @@ func run(t testing.TB, p mcpkit.Package, cases []Case) []error {
 	if err != nil {
 		return []error{err}
 	}
+	opts := mcpkit.EndpointOptions{Implementation: mcp.Implementation{Name: "packagetest", Version: "0"},
+		Access: mcpkit.PublicReadOnly("package test"), Instructions: rule}
+	httpOpts := mcpkit.HTTPOptions{BodyBytes: bodyBytes, WriteDeadline: time.Minute}
+	if writes {
+		opts.Access = mcpkit.Protected(passThrough, "package test: every request is admitted")
+		opts.Writes = &mcpkit.WritePolicy{Authorize: allow}
+		httpOpts.Limiter, httpOpts.Subject = httpguard.NewSubjectLimiter(rate.Inf, 1, time.Minute), subjectKey
+	}
+	if !writes {
+		p := makePackage(t)
+		if w := declaredWrites(p, rule); w != nil {
+			return []error{fmt.Errorf("package %q declares the writes %q; test it with CheckWrites", p.Name, w)}
+		}
+	}
 	var routes []mcpkit.Route
 	for _, pr := range profiles {
-		ep, err := b.Endpoint(pr.name, mcpkit.EndpointOptions{Implementation: mcp.Implementation{Name: "packagetest", Version: "0"},
-			Access: mcpkit.PublicReadOnly("package test"), Instructions: rule, Profile: pr.profile})
+		opts.Profile = pr.profile
+		ep, err := b.Endpoint(pr.name, opts)
 		if err == nil {
-			err = ep.AddPackage(p, host)
+			err = ep.AddPackage(makePackage(t), host)
 		}
 		if err != nil {
 			return []error{err}
 		}
 		routes = append(routes, mcpkit.Route{Path: "/" + pr.name, Endpoint: ep})
 	}
+	tools, err := sameCatalog(catalogs, profiles[0].name, profiles[1].name)
+	if err != nil {
+		return []error{err}
+	}
 	if errs := coverage(tools, cases); errs != nil {
 		return errs
 	}
-	h, err := b.Handler(mcpkit.HTTPOptions{Routes: routes, BodyBytes: bodyBytes, WriteDeadline: time.Minute})
+	httpOpts.Routes = routes
+	h, err := b.Handler(httpOpts)
 	if err != nil {
 		return []error{err}
 	}
@@ -208,6 +283,17 @@ func rpc(ctx context.Context, client *http.Client, path, method string, params a
 		return nil, fmt.Errorf("%s: %s", method, msg.Error.Message)
 	}
 	return msg.Result, nil
+}
+
+// sameCatalog returns the one catalog both endpoints admitted, or an error
+// when a package factory returned different tools for the two profiles:
+// cases, coverage and schema checks apply to one catalog.
+func sameCatalog(catalogs [][]string, first, second string) ([]string, error) {
+	a, b := slices.Sorted(slices.Values(catalogs[0])), slices.Sorted(slices.Values(catalogs[1]))
+	if !slices.Equal(a, b) {
+		return nil, fmt.Errorf("the package admitted tools %q on %s but %q on %s; a package factory must return the same tools for every profile", a, first, b, second)
+	}
+	return catalogs[0], nil
 }
 
 // coverage requires a successful case for every tool and no case for an

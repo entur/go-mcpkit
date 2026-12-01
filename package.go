@@ -37,8 +37,8 @@ type Package struct {
 	Tools []Tool
 }
 
-// Tool is one tool of a package, built only by Read or Projected; the zero
-// Tool is refused.
+// Tool is one tool of a package, built only by Read, Projected or Write; the
+// zero Tool is refused.
 type Tool struct {
 	prepare func(*Endpoint, *packaged) (*prepared, error)
 	short   *string
@@ -56,6 +56,14 @@ func Projected(t ProjectedTool) Tool {
 	return Tool{prepare: func(ep *Endpoint, pk *packaged) (*prepared, error) { return prepareProjected(ep, t, pk) }}
 }
 
+// Write declares a typed additive write. Its payload must not declare a
+// top-level event_id: the envelope's event_id is the host's. A package with a
+// write registers only on an endpoint with a WritePolicy and with
+// HostPolicy.AllowWrites.
+func Write[I, O any](t WriteTool[I, O]) Tool {
+	return Tool{prepare: func(ep *Endpoint, pk *packaged) (*prepared, error) { return prepareWrite(ep, t, pk) }}
+}
+
 // WithShortDescription returns a copy that uses text on a ProfileM365
 // endpoint. Text is never truncated: a ProfileM365 endpoint refuses a tool
 // whose effective description exceeds 1,024 Unicode code points, and text
@@ -65,11 +73,20 @@ func (t Tool) WithShortDescription(text string) Tool {
 	return t
 }
 
-// ToolInfo is what the host admits: the final wording for this endpoint and
-// the output budget.
+// ToolInfo is what the host admits: the final wording for this endpoint, the
+// output budget and the declared effect. The effect flags describe the
+// declaration; they do not prove what a handler does.
 type ToolInfo struct {
 	Name, Title, Description string
 	Output                   output.Policy
+	// ReadOnly is false for a write.
+	ReadOnly bool
+	// Idempotent is a write's declared promise; for a read, the descriptor's
+	// own idempotentHint.
+	Idempotent bool
+	// OpenWorld is the effective openWorldHint: true when the descriptor
+	// leaves it out.
+	OpenWorld bool
 }
 
 // HostPolicy is the host's policy for one package on one endpoint. Every
@@ -79,15 +96,21 @@ type HostPolicy struct {
 	// before any registers. An error refuses the whole package. It must not
 	// register tools or serve.
 	Admit func(PackageInfo, []ToolInfo) error
-	// Authorize runs for every call after event issuance and before input
-	// validation or module code. An error refuses the call with the text of
+	// Authorize runs for every call after event issuance (and, for a write,
+	// after the endpoint's write policy) and before input validation or
+	// module code. An error refuses the call with the text of
 	// the first host summary it matches, or the effective fallback; module
 	// text never answers it.
 	Authorize func(ctx context.Context, tool string) error
 	// Failures are searched before the module's catalog. Unkeyed only.
 	Failures []Summary
-	// Fallback, when non-empty, replaces the module's fallback.
+	// Fallback, when non-empty, replaces the module's fallback. For a
+	// package with a write, it and every summary must hold for an unknown
+	// outcome: a failure is not proof that nothing was written.
 	Fallback string
+	// AllowWrites admits a package that declares a write; false refuses the
+	// whole package. The endpoint must also have a WritePolicy.
+	AllowWrites bool
 }
 
 // packaged is a package's host policy, frozen for one AddPackage call.
@@ -113,9 +136,11 @@ const (
 )
 
 // AddPackage prepares every tool of p for ep, lets h.Admit refuse them, then
-// registers them all or none: an error leaves the endpoint's tools, its SDK
-// tool list and the Registered observations unchanged. Registering on another
-// endpoint is another call.
+// registers them all or none. A package with a write is refused unless ep has
+// a WritePolicy and h.AllowWrites is set; no tool is ever omitted or
+// downgraded to make a package fit. An error leaves the endpoint's tools, its
+// SDK tool list and the Registered observations unchanged. Registering on
+// another endpoint is another call.
 func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error {
 	fail := func(format string, args ...any) error {
 		return fmt.Errorf("mcpkit: package %q: %s", p.Name, fmt.Sprintf(format, args...))
@@ -149,13 +174,16 @@ func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error {
 	infos := make([]ToolInfo, 0, len(tools))
 	for i, t := range tools {
 		if t.prepare == nil {
-			return fail("tool %d is zero; build it with Read or Projected", i)
+			return fail("tool %d is zero; build it with Read, Projected or Write", i)
 		}
 		x, err := t.prepare(ep, pk)
 		if err != nil {
 			return err
 		}
 		d := x.desc
+		if x.effect.write && !h.AllowWrites {
+			return toolError(d, errors.New("a write needs HostPolicy.AllowWrites"))
+		}
 		if t.short != nil && (!fixedText(*t.short) || utf8.RuneCountInString(*t.short) > maxDescription) {
 			return toolError(d, errors.New("the short description is blank or longer than 1,024 code points"))
 		}
@@ -174,7 +202,9 @@ func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error {
 			return toolError(d, errors.New("declared twice in the package"))
 		}
 		batch = append(batch, x)
-		infos = append(infos, ToolInfo{Name: d.Name, Title: d.Title, Description: d.Description, Output: x.policy})
+		infos = append(infos, ToolInfo{Name: d.Name, Title: d.Title, Description: d.Description, Output: x.policy,
+			ReadOnly: !x.effect.write, Idempotent: d.Annotations.IdempotentHint,
+			OpenWorld: d.Annotations.OpenWorldHint == nil || *d.Annotations.OpenWorldHint})
 	}
 	if h.Admit != nil {
 		if err := h.Admit(pk.info, infos); err != nil {

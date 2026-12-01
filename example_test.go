@@ -177,11 +177,17 @@ func stopTools(names stopNames) mcpkit.Package {
 }
 
 // callTool posts one tools/call and returns its result's text.
-func callTool(h http.Handler, tool, args string) string {
+func callTool(h http.Handler, tool, args string) string { return callToolAs(h, "", tool, args) }
+
+// callToolAs is callTool with a bearer token, when token is not empty.
+func callToolAs(h http.Handler, token, tool, args string) string {
 	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + tool + `","arguments":` + args + `}}`
 	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	var resp struct {
@@ -229,4 +235,102 @@ func Example_toolPackage() {
 	// [event_id: evt-1]
 	// Give a stop id.
 	// [event_id: evt-1]
+}
+
+type proposalIn struct {
+	Text string `json:"text" jsonschema:"the proposed change, in the user's words"`
+}
+
+type proposalOut struct {
+	Status string `json:"status"`
+}
+
+// proposalTools is a module's factory for a package with one additive write:
+// it adds a proposal to a review queue the host built. Its failure texts hold
+// for an unknown outcome, since a failed write may still have been saved.
+func proposalTools(queue *[]string) mcpkit.Package {
+	return mcpkit.Package{Name: "proposals", Owner: mcpkit.Owner{Team: "Proposals", Contact: "proposals@example.com"}, Tools: []mcpkit.Tool{
+		mcpkit.Write(mcpkit.WriteTool[proposalIn, proposalOut]{
+			Tool:     &mcp.Tool{Name: "propose", Title: "Propose a change", Description: "Adds a proposal to the review queue.", Annotations: &mcp.ToolAnnotations{OpenWorldHint: new(false)}},
+			Output:   output.Policy{MaxEnvelopeBytes: 1 * output.KiB, MaxStringBytes: 64},
+			Failures: mcpkit.Failures{Fallback: "The proposal may or may not have been saved; check the queue before proposing it again."},
+			Handle: func(_ context.Context, _ *mcp.CallToolRequest, in proposalIn) (proposalOut, error) {
+				*queue = append(*queue, in.Text)
+				return proposalOut{Status: "received"}, nil
+			},
+		}),
+	}}
+}
+
+// A host serves a module's additive write on purpose, twice: on a Protected
+// endpoint with a write policy, and for the package with AllowWrites. The
+// toy authentication says who calls; the write policy decides who may write.
+func Example_writeTool() {
+	type callerKey struct{}
+	bearer := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			caller, ok := map[string]string{"Bearer editor": "editor", "Bearer viewer": "viewer"}[r.Header.Get("Authorization")]
+			if !ok {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), callerKey{}, caller)))
+		})
+	}
+	errNotEditor := errors.New("not an editor")
+	rule, err := mcpkit.UntrustedDataRule(mcpkit.English, "a proposal receipt", "", "Use propose only for a change the user asked to submit.")
+	if err != nil {
+		log.Fatal(err)
+	}
+	b := mcpkit.New(mcpkit.Options{EventID: func(context.Context, mcpkit.Start) (string, error) { return "evt-1", nil }})
+	ep, err := b.Endpoint("proposals", mcpkit.EndpointOptions{
+		Implementation: mcp.Implementation{Name: "proposals", Version: "0.1.0"},
+		Access:         mcpkit.Protected(bearer, "holders of a demo token"),
+		Instructions:   rule,
+		Writes: &mcpkit.WritePolicy{Authorize: func(ctx context.Context, _ string) error {
+			if ctx.Value(callerKey{}) != "editor" {
+				return errNotEditor
+			}
+			return nil
+		}},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	var queue []string
+	err = ep.AddPackage(proposalTools(&queue), mcpkit.HostPolicy{
+		AllowWrites: true,
+		Admit: func(_ mcpkit.PackageInfo, tools []mcpkit.ToolInfo) error {
+			for _, t := range tools {
+				fmt.Println("admitting", t.Name, "read-only:", t.ReadOnly, "idempotent:", t.Idempotent, "open world:", t.OpenWorld)
+			}
+			return nil
+		},
+		Failures: []mcpkit.Summary{{Class: errNotEditor, Text: "Only editors may propose changes."}},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	h, err := b.Handler(mcpkit.HTTPOptions{
+		Routes:  []mcpkit.Route{{Path: "/mcp", Endpoint: ep}},
+		Limiter: httpguard.NewSubjectLimiter(rate.Every(time.Second), 10, time.Minute),
+		Subject: func(ctx context.Context) (string, bool) {
+			s, ok := ctx.Value(callerKey{}).(string)
+			return s, ok
+		},
+		BodyBytes:     64 * output.KiB,
+		WriteDeadline: time.Minute,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(callToolAs(h, "viewer", "propose", `{"text":"Rename the harbour stop"}`))
+	fmt.Println(callToolAs(h, "editor", "propose", `{"text":"Rename the harbour stop"}`))
+	fmt.Println(queue)
+	// Output:
+	// admitting propose read-only: false idempotent: false open world: false
+	// Only editors may propose changes.
+	// [event_id: evt-1]
+	// {"schema_version":2,"event_id":"evt-1","untrusted_data":{"status":"received"}}
+	// [Rename the harbour stop]
 }

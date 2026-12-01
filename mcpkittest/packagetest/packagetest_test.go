@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -95,7 +96,7 @@ func TestRunnerFindings(t *testing.T) {
 			p, cases = tc.pkg()
 		}
 		var got []string
-		for _, err := range run(t, p, cases) {
+		for _, err := range run(t, func(testing.TB) mcpkit.Package { return p }, cases, false) {
 			got = append(got, err.Error())
 		}
 		if strings.Join(got, "|") != tc.want {
@@ -138,6 +139,124 @@ func TestRunnerFindings(t *testing.T) {
 	} {
 		if err := verify(tc.res, tc.isError, schema); tc.want == "" && err != nil || !strings.Contains(fmt.Sprint(err), tc.want) {
 			t.Errorf("%s: %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+var errSink = errors.New("sink unavailable")
+
+// proposals is a module's package with one additive write into a fake sink
+// the factory creates, and one read of that sink. A broken package answers
+// every write as an error.
+func proposals(made *[][]string, broken bool) func(testing.TB) mcpkit.Package {
+	return func(testing.TB) mcpkit.Package {
+		sink := &[]string{}
+		*made = append(*made, nil)
+		i := len(*made) - 1
+		policy := output.Policy{MaxEnvelopeBytes: 1024, MaxStringBytes: 128}
+		catalog := mcpkit.Failures{Fallback: "The proposal may or may not have been saved.",
+			Ordered: []mcpkit.Summary{{Class: errSink, Text: "The proposal may or may not have been saved; check before submitting it again."}}}
+		return mcpkit.Package{Name: "proposals", Owner: mcpkit.Owner{Team: "Proposals", Contact: "proposals@example.com"}, Tools: []mcpkit.Tool{
+			mcpkit.Write(mcpkit.WriteTool[in, out]{Tool: &mcp.Tool{Name: "propose", Title: "Propose"}, Output: policy, Failures: catalog,
+				Handle: func(_ context.Context, _ *mcp.CallToolRequest, a in) (out, error) {
+					*sink = append(*sink, a.Text)
+					(*made)[i] = slices.Clone(*sink)
+					if a.Text == "timeout" || broken {
+						return out{}, errSink
+					}
+					return out{Echo: "received"}, nil
+				}}),
+			mcpkit.Read(mcpkit.ReadTool[struct{}, out]{Tool: &mcp.Tool{Name: "count", Title: "Count"}, Output: policy, Failures: catalog,
+				Handle: func(context.Context, *mcp.CallToolRequest, struct{}) (out, error) {
+					return out{Echo: fmt.Sprint(len(*sink))}, nil
+				}}),
+		}}
+	}
+}
+
+func TestCheckRefusesWrites(t *testing.T) {
+	var made [][]string
+	errs := run(t, func(tb testing.TB) mcpkit.Package { return proposals(&made, false)(tb) }, []Case{{Tool: "propose"}, {Tool: "count"}}, false)
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), `declares the writes ["propose"]; test it with CheckWrites`) {
+		t.Errorf("Check on a write package: %v", errs)
+	}
+	for _, sink := range made {
+		if sink != nil {
+			t.Errorf("Check ran a write: %v", made)
+		}
+	}
+}
+
+func TestCheckWrites(t *testing.T) {
+	var made [][]string
+	cases := []Case{
+		{Tool: "propose", Arguments: map[string]any{"text": "a"}},
+		{Tool: "propose", Arguments: map[string]any{"text": "timeout"}, WantError: true},
+		{Tool: "count"},
+	}
+	CheckWrites(t, proposals(&made, false), cases)
+	// One fresh package per profile: each sink saw each write once.
+	if fmt.Sprint(made) != "[[a timeout] [a timeout]]" {
+		t.Errorf("sinks = %v", made)
+	}
+
+	made = nil
+	var got []string
+	for _, err := range run(t, proposals(&made, true), cases, true) {
+		got = append(got, err.Error())
+	}
+	if strings.Join(got, "|") != "propose on default: isError = true, want false|propose on m365: isError = true, want false" {
+		t.Errorf("broken write package: %q", got)
+	}
+	made = nil
+	if errs := run(t, proposals(&made, false), cases[2:], true); len(errs) != 1 || !strings.Contains(errs[0].Error(), `tool "propose" has no successful case`) {
+		t.Errorf("uncovered write: %v", errs)
+	}
+}
+
+// receipt is a write's payload in the catalog tests.
+type receipt struct {
+	Status string `json:"status"`
+}
+
+func receiptWrite(name string) mcpkit.Tool {
+	return mcpkit.Write(mcpkit.WriteTool[struct{}, receipt]{Tool: &mcp.Tool{Name: name, Title: name},
+		Output: output.Policy{MaxEnvelopeBytes: 1024, MaxStringBytes: 128}, Failures: mcpkit.Failures{Fallback: "The outcome is unknown."},
+		Handle: func(context.Context, *mcp.CallToolRequest, struct{}) (receipt, error) {
+			return receipt{Status: "received"}, nil
+		}})
+}
+
+// TestCheckWritesCatalog: a factory must return the same tools for every
+// profile, and every tool of that one catalog needs a successful case.
+func TestCheckWritesCatalog(t *testing.T) {
+	factory := func(extraOn int) func(testing.TB) mcpkit.Package {
+		calls := 0
+		return func(testing.TB) mcpkit.Package {
+			calls++
+			p := mcpkit.Package{Name: "receipts", Owner: mcpkit.Owner{Team: "Receipts", Contact: "receipts@example.com"}, Tools: []mcpkit.Tool{receiptWrite("covered")}}
+			if extraOn == 0 || extraOn == calls {
+				p.Tools = append(p.Tools, receiptWrite("uncovered"))
+			}
+			return p
+		}
+	}
+	cases := []Case{{Tool: "covered"}}
+	for _, tc := range []struct {
+		name    string
+		extraOn int // the factory call that adds "uncovered"; 0 for every call
+		want    string
+	}{
+		{"extra write only on the first endpoint", 1, `the package admitted tools ["covered" "uncovered"] on default but ["covered"] on m365; a package factory must return the same tools for every profile`},
+		{"extra write only on the second endpoint", 2, `the package admitted tools ["covered"] on default but ["covered" "uncovered"] on m365; a package factory must return the same tools for every profile`},
+		{"the same uncovered write on both", 0, `tool "uncovered" has no successful case`},
+	} {
+		var got []string
+		for _, err := range run(t, factory(tc.extraOn), cases, true) {
+			got = append(got, err.Error())
+		}
+		if strings.Join(got, "|") != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
 		}
 	}
 }

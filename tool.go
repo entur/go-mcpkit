@@ -19,7 +19,8 @@ import (
 )
 
 // ReadTool is a typed read-only tool. Its input schema is inferred from I and
-// its output schema from O; Tool carries neither.
+// its output schema from O; Tool carries neither. A tool that changes state
+// is a WriteTool, never a ReadTool.
 type ReadTool[I, O any] struct {
 	// Tool supplies the name, a non-blank title, the description and
 	// optional annotations. The kit copies it and marks it read-only.
@@ -40,17 +41,71 @@ func AddReadTool[I, O any](ep *Endpoint, t ReadTool[I, O]) error {
 	return ep.commit("", p)
 }
 
+// WriteTool is a typed additive write: it adds a record and never changes or
+// deletes existing state. Its input schema is inferred from I and its output
+// schema from O; Tool carries neither. A write registers only on an endpoint
+// with a WritePolicy, and a package that declares one only with
+// HostPolicy.AllowWrites.
+type WriteTool[I, O any] struct {
+	// Tool supplies the name, a non-blank title, the description and
+	// optional annotations. The kit copies it and derives the effect hints:
+	// readOnlyHint false, destructiveHint false and idempotentHint from
+	// Idempotent. openWorldHint stays the descriptor's own (absent means
+	// true). A descriptor that claims readOnlyHint, destructiveHint, or
+	// idempotentHint while Idempotent is false is refused.
+	Tool *mcp.Tool
+	// Idempotent is a reviewed promise of the handler and its sink that a
+	// repeated call with the same arguments adds nothing more. The kit
+	// publishes it and does not implement it.
+	Idempotent bool
+	Output     output.Policy
+	// Failures answer every failure of the call. A failure is not proof that
+	// nothing was written, so every text must hold for an unknown outcome.
+	Failures Failures
+	// Handle runs only for input that validated and decoded into I, after
+	// every authorization check passed. Its error selects a Failures text
+	// and is never rendered. The kit never retries or rolls back a call.
+	Handle func(context.Context, *mcp.CallToolRequest, I) (O, error)
+}
+
+// AddWriteTool registers t on ep, which must have a WritePolicy.
+func AddWriteTool[I, O any](ep *Endpoint, t WriteTool[I, O]) error {
+	p, err := prepareWrite(ep, t, nil)
+	if err != nil {
+		return err
+	}
+	return ep.commit("", p)
+}
+
+// effect is a tool's declared effect, fixed by its declaration type.
+type effect struct {
+	write      bool
+	idempotent bool // writes only
+}
+
 // prepareRead prepares t for ep; pk is nil for a direct tool.
 func prepareRead[I, O any](ep *Endpoint, t ReadTool[I, O], pk *packaged) (*prepared, error) {
-	if t.Handle == nil {
-		return nil, toolError(t.Tool, errors.New("no handler"))
+	return prepareTyped(ep, t.Tool, effect{}, t.Output, t.Failures, t.Handle, pk)
+}
+
+// prepareWrite prepares t for ep; pk is nil for a direct tool.
+func prepareWrite[I, O any](ep *Endpoint, t WriteTool[I, O], pk *packaged) (*prepared, error) {
+	return prepareTyped(ep, t.Tool, effect{write: true, idempotent: t.Idempotent}, t.Output, t.Failures, t.Handle, pk)
+}
+
+// prepareTyped prepares a typed tool of either effect. Its handler runs only
+// for input that validated and decoded into I.
+func prepareTyped[I, O any](ep *Endpoint, tool *mcp.Tool, eff effect, policy output.Policy, failures Failures,
+	handle func(context.Context, *mcp.CallToolRequest, I) (O, error), pk *packaged) (*prepared, error) {
+	if handle == nil {
+		return nil, toolError(tool, errors.New("no handler"))
 	}
-	if t.Tool != nil && t.Tool.InputSchema != nil {
-		return nil, toolError(t.Tool, errors.New("the input schema is inferred; leave InputSchema nil"))
+	if tool != nil && tool.InputSchema != nil {
+		return nil, toolError(tool, errors.New("the input schema is inferred; leave InputSchema nil"))
 	}
 	in, err := jsonschema.For[I](nil)
 	if err != nil {
-		return nil, toolError(t.Tool, fmt.Errorf("input schema: %w", err))
+		return nil, toolError(tool, fmt.Errorf("input schema: %w", err))
 	}
 	var out *jsonschema.Schema
 	if ep.profile != ProfileM365 {
@@ -63,9 +118,9 @@ func prepareRead[I, O any](ep *Endpoint, t ReadTool[I, O], pk *packaged) (*prepa
 		}
 	}
 	if err != nil {
-		return nil, toolError(t.Tool, fmt.Errorf("output schema: %w", err))
+		return nil, toolError(tool, fmt.Errorf("output schema: %w", err))
 	}
-	return ep.prepare(t.Tool, in, out, t.Output, t.Failures, pk,
+	return ep.prepare(tool, eff, in, out, policy, failures, pk,
 		func(ctx context.Context, req *mcp.CallToolRequest, raw json.RawMessage, _ any, invalid error) (any, bool, error) {
 			if invalid != nil {
 				return nil, false, invalid
@@ -74,7 +129,7 @@ func prepareRead[I, O any](ep *Endpoint, t ReadTool[I, O], pk *packaged) (*prepa
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, false, output.ErrInvalidArgument
 			}
-			out, err := t.Handle(ctx, req, in)
+			out, err := handle(ctx, req, in)
 			return out, false, err
 		})
 }
@@ -135,7 +190,7 @@ func prepareProjected(ep *Endpoint, t ProjectedTool, pk *packaged) (*prepared, e
 			return nil, toolError(t.Tool, fmt.Errorf("output schema: %w", err))
 		}
 	}
-	return ep.prepare(t.Tool, in, out, t.Output, t.Failures, pk,
+	return ep.prepare(t.Tool, effect{}, in, out, t.Output, t.Failures, pk,
 		func(ctx context.Context, req *mcp.CallToolRequest, _ json.RawMessage, args any, invalid error) (any, bool, error) {
 			m, _ := args.(map[string]any)
 			return t.Handle(ctx, req, m, invalid)
@@ -155,10 +210,11 @@ func payloadEventID(s *jsonschema.Schema) error {
 // (nil when invalid is set).
 type invoker func(ctx context.Context, req *mcp.CallToolRequest, raw json.RawMessage, args any, invalid error) (any, bool, error)
 
-// prepared is a tool ready to commit: its frozen descriptor and final
-// handler.
+// prepared is a tool ready to commit: its frozen descriptor, declared
+// effect and final handler.
 type prepared struct {
 	desc    *mcp.Tool
+	effect  effect
 	policy  output.Policy
 	handler mcp.ToolHandler
 }
@@ -171,6 +227,10 @@ type callee struct {
 	failures Failures // its Fallback is the effective one
 	invoke   invoker
 	check    func([]byte) // the test hook's validator; nil outside tests
+	// Writes only: the endpoint's write authorizer, which runs for every
+	// call before the package's Authorize.
+	write     bool
+	writeAuth func(context.Context, string) error
 	// Packaged tools only.
 	info      PackageInfo
 	authorize func(context.Context, string) error
@@ -180,9 +240,14 @@ type callee struct {
 // prepare is the one registration core's first half. It snapshots the
 // descriptor, resolves the input schema, freezes the failure catalog and
 // builds the final handler, without touching the endpoint. commit is the
-// second half.
-func (ep *Endpoint) prepare(t *mcp.Tool, in, out *jsonschema.Schema, policy output.Policy, failures Failures, pk *packaged, invoke invoker) (*prepared, error) {
-	d, err := readOnlyDescriptor(t)
+// second half. A write is refused on an endpoint without a write policy, so
+// no registration path serves one on a PublicReadOnly or LocalProcess
+// endpoint.
+func (ep *Endpoint) prepare(t *mcp.Tool, eff effect, in, out *jsonschema.Schema, policy output.Policy, failures Failures, pk *packaged, invoke invoker) (*prepared, error) {
+	if eff.write && ep.writes == nil {
+		return nil, toolError(t, errors.New("a write needs an endpoint with a WritePolicy, which only a Protected endpoint accepts"))
+	}
+	d, err := descriptor(t, eff)
 	if err != nil {
 		return nil, toolError(t, err)
 	}
@@ -211,10 +276,13 @@ func (ep *Endpoint) prepare(t *mcp.Tool, in, out *jsonschema.Schema, policy outp
 		d.OutputSchema = out
 	}
 	c := &callee{name: d.Name, schema: resolved, policy: policy, failures: f, invoke: invoke, check: kittest.For(d)}
+	if eff.write {
+		c.write, c.writeAuth = true, ep.writes
+	}
 	if pk != nil {
 		pk.apply(c)
 	}
-	return &prepared{desc: d, policy: policy, handler: ep.handler(c)}, nil
+	return &prepared{desc: d, effect: eff, policy: policy, handler: ep.handler(c)}, nil
 }
 
 // commit registers prepared tools on ep, all or none: pkg names their
@@ -259,7 +327,7 @@ func (ep *Endpoint) handler(c *callee) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (result *mcp.CallToolResult, _ error) {
 		start := time.Now()
 		raw := json.RawMessage("{}")
-		begin := Start{Tool: c.name, Endpoint: ep.name, Package: c.info, HasInput: req != nil && req.Params != nil}
+		begin := Start{Tool: c.name, Endpoint: ep.name, Package: c.info, ReadOnly: !c.write, HasInput: req != nil && req.Params != nil}
 		if begin.HasInput {
 			begin.InputBytes = len(req.Params.Arguments)
 			if len(req.Params.Arguments) > 0 {
@@ -272,7 +340,7 @@ func (ep *Endpoint) handler(c *callee) mcp.ToolHandler {
 		var token string
 		if obs.Completed != nil {
 			defer func() {
-				done := Completion{Tool: c.name, Endpoint: ep.name, Package: c.info, EventID: token, Duration: time.Since(start), HasOutput: result != nil}
+				done := Completion{Tool: c.name, Endpoint: ep.name, Package: c.info, ReadOnly: !c.write, EventID: token, Duration: time.Since(start), HasOutput: result != nil}
 				if result != nil {
 					done.IsError = result.IsError
 					done.OutputBytes = len(result.Content[0].(*mcp.TextContent).Text)
@@ -305,7 +373,8 @@ type outcome struct {
 }
 
 // respond issues the call's token, authorizes, validates, invokes and packs
-// one call. A panic in any of those becomes the effective fallback failure:
+// one call. A write is authorized twice, by the endpoint's write policy and
+// then by the package's Authorize when set, before its input is validated. A panic in any of those becomes the effective fallback failure:
 // the SDK runs tool handlers on its own goroutine, where no HTTP recovery
 // reaches, so an unrecovered panic would end the process. Observers and the
 // test hook run outside, in the handler, so their panics are not recovered.
@@ -328,6 +397,15 @@ func (c *callee) respond(ctx context.Context, req *mcp.CallToolRequest, raw json
 		o.token = id
 	}
 	token := o.token
+	if c.writeAuth != nil {
+		if err := c.writeAuth(ctx, c.name); err != nil {
+			text := c.refusal(err)
+			if c.info.Name == "" {
+				text = c.text(err) // a direct write is the host's own tool
+			}
+			return outcome{res: failure(text, token), token: token}
+		}
+	}
 	if c.authorize != nil {
 		if err := c.authorize(ctx, c.name); err != nil {
 			return outcome{res: failure(c.refusal(err), token), token: token}
@@ -405,9 +483,13 @@ func failure(text, token string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: text}}}
 }
 
-// readOnlyDescriptor snapshots t without its schemas, so later changes to t
-// cannot reach the published descriptor, and marks it read-only.
-func readOnlyDescriptor(t *mcp.Tool) (*mcp.Tool, error) {
+// descriptor snapshots t without its schemas, so later changes to t cannot
+// reach the published descriptor, and sets the effect hints its declaration
+// implies. A read is marked read-only and may not claim to be destructive. A
+// write is marked not read-only, not destructive and idempotent exactly when
+// declared so; a descriptor that claims otherwise is refused, never
+// corrected.
+func descriptor(t *mcp.Tool, eff effect) (*mcp.Tool, error) {
 	switch {
 	case t == nil || t.Name == "":
 		return nil, errors.New("no tool name")
@@ -417,8 +499,19 @@ func readOnlyDescriptor(t *mcp.Tool) (*mcp.Tool, error) {
 		return nil, errors.New("the output schema is the kit's; leave OutputSchema nil")
 	case t.Meta != nil:
 		return nil, errors.New("_meta is not supported")
-	case t.Annotations != nil && t.Annotations.DestructiveHint != nil && *t.Annotations.DestructiveHint:
-		return nil, errors.New("a read-only tool cannot be destructive")
+	}
+	if a := t.Annotations; a != nil {
+		destructive := a.DestructiveHint != nil && *a.DestructiveHint
+		switch {
+		case !eff.write && destructive:
+			return nil, errors.New("a read-only tool cannot be destructive")
+		case eff.write && a.ReadOnlyHint:
+			return nil, errors.New("a write cannot claim readOnlyHint")
+		case eff.write && destructive:
+			return nil, errors.New("an additive write cannot be destructive")
+		case eff.write && a.IdempotentHint && !eff.idempotent:
+			return nil, errors.New("idempotentHint is set but Idempotent is false")
+		}
 	}
 	c := *t
 	c.InputSchema = nil
@@ -429,7 +522,13 @@ func readOnlyDescriptor(t *mcp.Tool) (*mcp.Tool, error) {
 	if d.Annotations == nil {
 		d.Annotations = &mcp.ToolAnnotations{}
 	}
-	d.Annotations.ReadOnlyHint = true
+	if eff.write {
+		d.Annotations.ReadOnlyHint = false
+		d.Annotations.DestructiveHint = new(false)
+		d.Annotations.IdempotentHint = eff.idempotent
+	} else {
+		d.Annotations.ReadOnlyHint = true
+	}
 	return d, nil
 }
 
