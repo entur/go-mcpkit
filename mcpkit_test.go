@@ -401,8 +401,13 @@ func TestReadToolBoundary(t *testing.T) {
 				t.Errorf("%s/%d: %v %q calls=%d", tc.name, profile, res.IsError, text(res), calls)
 			}
 			if !res.IsError {
-				var fromText any
-				if err := json.Unmarshal([]byte(text(res)), &fromText); err != nil || !reflect.DeepEqual(fromText, res.StructuredContent) {
+				// Compare with numbers kept as json.Number on both sides: SDK
+				// clients decode StructuredContent numbers differently across
+				// versions (float64 before v1.9.0, json.Number since).
+				fromText, err := decodeNumbers(text(res))
+				structured, merr := json.Marshal(res.StructuredContent)
+				fromStructured, serr := decodeNumbers(string(structured))
+				if err != nil || merr != nil || serr != nil || !reflect.DeepEqual(fromText, fromStructured) {
 					t.Errorf("%s/%d: structured copy %v differs from the text", tc.name, profile, res.StructuredContent)
 				}
 			}
@@ -1005,3 +1010,12 @@ func TestUntrustedDataRule(t *testing.T) {
 type panicMarshaler struct{}
 
 func (panicMarshaler) MarshalJSON() ([]byte, error) { panic("marshal panic") }
+
+// decodeNumbers decodes one JSON value with numbers kept as json.Number.
+func decodeNumbers(s string) (any, error) {
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	var v any
+	err := dec.Decode(&v)
+	return v, err
+}
