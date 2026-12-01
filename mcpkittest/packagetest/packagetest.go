@@ -47,7 +47,12 @@ type Case struct {
 	// WantError is the result's isError: a literal failure, or a projected
 	// payload that reports a tool error.
 	WantError bool
-	// Check, when set, asserts what the runner cannot, once per endpoint.
+	// Check, when set, asserts what the runner cannot, once per endpoint. It
+	// receives the result as the SDK client decodes it: since go-sdk v1.9.0,
+	// numbers in StructuredContent are json.Number, not float64 (the
+	// MCPGODEBUG setting structuredcontentfloat64=1 restores float64 until
+	// go-sdk v1.11.0). Assert on json.Number, or decode the structured
+	// content into a typed value.
 	Check func(testing.TB, *mcp.CallToolResult)
 }
 

@@ -95,8 +95,12 @@ func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 	}
 	for _, r := range opts.Routes {
 		ep := r.Endpoint
+		// StreamKeepAlive is negative: no SSE keep-alive comments. JSON
+		// responses never carry them, and the only stream, the
+		// subscriptions/listen answer, closes at once; pinning it keeps that
+		// contract independent of the SDK's default (30 s since v1.9.0).
 		var h http.Handler = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return ep.server },
-			&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+			&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, StreamKeepAlive: -1})
 		if r.AfterLimit != nil {
 			h = r.AfterLimit(h)
 		}
