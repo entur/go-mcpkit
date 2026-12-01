@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.0](https://github.com/entur/go-mcpkit/compare/v0.4.0...v0.5.0) (2026-12-01)
+
+
+### Features
+
+* let hosts own packaged tool wording and add the add-mcp-package skill ([#18](https://github.com/entur/go-mcpkit/issues/18)) ([fe7c5ce](https://github.com/entur/go-mcpkit/commit/fe7c5ce83ffdc67515403e1e1964a7bfe5329cee))
+
+
+### Bug Fixes
+
+* turn off SDK stream keep-alive and document json.Number in packagetest ([#25](https://github.com/entur/go-mcpkit/issues/25)) ([21f1560](https://github.com/entur/go-mcpkit/commit/21f1560722bf7667af4925331e7b2f5ef9bdd5df))
+
 ## [0.4.0](https://github.com/entur/go-mcpkit/compare/v0.3.0...v0.4.0) (2026-12-01)
 
 
