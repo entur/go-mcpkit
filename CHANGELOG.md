@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/entur/go-mcpkit/compare/v0.3.0...v0.4.0) (2026-12-01)
+
+
+### Features
+
+* add additive write tools that a host serves on purpose ([#15](https://github.com/entur/go-mcpkit/issues/15)) ([f064d93](https://github.com/entur/go-mcpkit/commit/f064d93ff35d146b1af4100bec60a3bccbf3d9ff))
+
 ## [0.3.0](https://github.com/entur/go-mcpkit/compare/v0.2.0...v0.3.0) (2026-11-30)
 
 
