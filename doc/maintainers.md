@@ -8,7 +8,6 @@ Operations, CI and release material for the people who run this repository. User
 |---|---|---|
 | `ci.yml` | `test (floor)`, `test (stable)`, `test-386`, `lint`, `vuln`, `fuzz`, `scripts`, `zizmor` | pull requests, pushes to `main`, weekly |
 | `codeql.yml` | `CodeQL (go)`, `CodeQL (actions)` on pull requests; the shared code-scan workflow on `main` and weekly | as stated |
-| `scorecard.yml` | OpenSSF Scorecard | pushes to `main`, weekly |
 | `release.yml` | release-please, `verify-module`, tag audit | pushes to `main` |
 | `tag-guard.yml` | tag audit and issue on failure | `v*` tag push, daily, on demand from `main`, from `release.yml` |
 
