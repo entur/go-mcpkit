@@ -72,7 +72,26 @@ func main() {
 }
 ```
 
-[example_test.go](example_test.go) has runnable examples of a protected HTTP endpoint with its own toy authentication, of several endpoints, one with the Microsoft 365 descriptor profile, of a host admitting a module's tool package ([ADR 0002](doc/adr/0002-tool-packages.adoc)), and of a host serving a module's additive write on a protected endpoint ([ADR 0003](doc/adr/0003-write-tools.adoc)).
+[example_test.go](example_test.go) has runnable examples of a protected HTTP endpoint with its own toy authentication, of several endpoints, one with the Microsoft 365 descriptor profile, of a host admitting a module's tool package ([ADR 0002](doc/adr/0002-tool-packages.adoc)), of a host serving a module's additive write on a protected endpoint ([ADR 0003](doc/adr/0003-write-tools.adoc)), and of a host publishing its own wording for a packaged tool ([ADR 0004](doc/adr/0004-host-wording.adoc)).
+
+## Adding a module's tool package
+
+A module ships a `mcpkit.Package` and suggests its tools' title, description and short description. Only the host sees every tool an endpoint publishes, so the host owns the wording ([ADR 0004](doc/adr/0004-host-wording.adoc)): per tool it keeps the suggestion, improves it or supplies missing text in `HostPolicy.Wording`, pinned to the suggestion it reviewed. When a later module version changes that suggestion, `AddPackage` fails with the tool and both pins until the host reviews it again. Wording never changes names, schemas, annotations or effects.
+
+```go
+err := ep.AddPackage(records.Tools(deps), mcpkit.HostPolicy{Wording: map[string]mcpkit.Wording{
+	"record_get":  {Based: "wording-v1:sha256:…"}, // reviewed, kept as is
+	"record_find": {Based: "wording-v1:sha256:…", Description: "Finds records by id prefix. To read one record, use record_get."},
+}})
+```
+
+`mcpkittest/catalogtest` supports the review in the host's tests: `Suggestions` returns a package's suggested wording and pins, and `Render` turns `Endpoint.Catalog()` (every committed tool of an endpoint, direct and packaged) into a stable JSON document per profile, compared with a committed golden. Build the endpoints with the host's normal registration function and fake dependencies; no HTTP handler or client is needed.
+
+This module ships the workflow as an agent skill, [skills/add-mcp-package/SKILL.md](skills/add-mcp-package/SKILL.md): resolve the selected kit version, read the module, render the catalogs, compare every new tool with its neighbours, decide and pin each tool's wording, and keep the goldens, a coverage test and a decision record in the host repository. A module path alone does not make an agent find the skill, so start the request with:
+
+> Add &lt;module&gt; to the MCP server; first read the add-mcp-package skill of the go-mcpkit version this module selects.
+
+The skill tells the agent to locate that version with `go list -mod=readonly -m -json github.com/entur/go-mcpkit`.
 
 ## Packages
 
@@ -86,6 +105,7 @@ func main() {
 | `enturauth` | OAuth resource server for Entur's Auth0 tenants: RFC 9068 token validation for a `Protected` endpoint, RFC 9728 metadata |
 | `mcpkittest` | Test helpers; import only from `_test.go` files |
 | `mcpkittest/packagetest` | Checks a module's tool package on both descriptor profiles, the way a host serves it (`CheckWrites` for a package with writes); import only from `_test.go` files |
+| `mcpkittest/catalogtest` | A package's suggested wording and pins, and an endpoint's catalog rendered as a golden; import only from `_test.go` files |
 | `mcpkittest/enturauthtest` | An in-memory Auth0 stand-in that mints test tokens; import only from `_test.go` files |
 
 ## Protected HTTP with Auth0

@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -87,6 +86,12 @@ type ToolInfo struct {
 	// OpenWorld is the effective openWorldHint: true when the descriptor
 	// leaves it out.
 	OpenWorld bool
+	// Suggested is the module's own wording, the same on every profile, and
+	// Effective the wording after the host's Wording entry, before the
+	// ProfileM365 selection; without an entry the two are equal.
+	Suggested, Effective ToolWording
+	// Based is the pin of Suggested, the value a Wording entry names.
+	Based string
 }
 
 // HostPolicy is the host's policy for one package on one endpoint. Every
@@ -111,6 +116,12 @@ type HostPolicy struct {
 	// AllowWrites admits a package that declares a write; false refuses the
 	// whole package. The endpoint must also have a WritePolicy.
 	AllowWrites bool
+	// Wording holds the host's wording for the package's tools, keyed by
+	// exact tool name. A key that names no tool of the package, or an entry
+	// whose Based is missing, malformed or not the pin of the tool's current
+	// suggestion, refuses the whole package. A tool without an entry
+	// publishes the module's wording. The map and its strings are copied.
+	Wording map[string]Wording
 }
 
 // packaged is a package's host policy, frozen for one AddPackage call.
@@ -135,10 +146,11 @@ const (
 	maxTeam, maxContact = 128, 256
 )
 
-// AddPackage prepares every tool of p for ep, lets h.Admit refuse them, then
-// registers them all or none. A package with a write is refused unless ep has
-// a WritePolicy and h.AllowWrites is set; no tool is ever omitted or
-// downgraded to make a package fit. An error leaves the endpoint's tools, its
+// AddPackage prepares every tool of p for ep, resolves the wording each
+// publishes from the module's suggestion and h.Wording, lets h.Admit refuse
+// them, then registers them all or none. A package with a write is refused
+// unless ep has a WritePolicy and h.AllowWrites is set; no tool is ever
+// omitted or downgraded to make a package fit. An error leaves the endpoint's tools, its
 // SDK tool list and the Registered observations unchanged. Registering on
 // another endpoint is another call.
 func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error {
@@ -170,8 +182,11 @@ func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error {
 	}
 	pk := &packaged{info: PackageInfo{Name: p.Name, Owner: p.Owner}, authorize: h.Authorize, host: host, fallback: h.Fallback}
 
+	words := copyWordings(h.Wording)
+
 	batch := make([]*prepared, 0, len(tools))
 	infos := make([]ToolInfo, 0, len(tools))
+	var wordErrs []error
 	for i, t := range tools {
 		if t.prepare == nil {
 			return fail("tool %d is zero; build it with Read, Projected or Write", i)
@@ -184,16 +199,8 @@ func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error {
 		if x.effect.write && !h.AllowWrites {
 			return toolError(d, errors.New("a write needs HostPolicy.AllowWrites"))
 		}
-		if t.short != nil && (!fixedText(*t.short) || utf8.RuneCountInString(*t.short) > maxDescription) {
+		if t.short != nil && !shortText(*t.short) {
 			return toolError(d, errors.New("the short description is blank or longer than 1,024 code points"))
-		}
-		if ep.profile == ProfileM365 {
-			if t.short != nil {
-				d.Description = *t.short
-			}
-			if utf8.RuneCountInString(d.Description) > maxDescription {
-				return toolError(d, errors.New("the description is longer than 1,024 code points; give a short description"))
-			}
 		}
 		if err := checkPackagedTool(d); err != nil {
 			return toolError(d, err)
@@ -201,10 +208,31 @@ func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error {
 		if slices.ContainsFunc(batch, func(o *prepared) bool { return o.desc.Name == d.Name }) {
 			return toolError(d, errors.New("declared twice in the package"))
 		}
+		src := ToolWording{Title: d.Title, Description: d.Description, Short: t.short}.clone()
+		based := wordingPin(p.Name, d.Name, src)
+		w, reviewed := words[d.Name]
+		eff, published, err := word(ep.profile, src, based, w, reviewed)
+		if err != nil {
+			wordErrs = append(wordErrs, fmt.Errorf("mcpkit: package %q: tool %q: %w", p.Name, d.Name, err))
+		}
+		d.Title, d.Description = eff.Title, published
+		x.review = review{info: pk.info, suggested: src, effective: eff, based: based}
 		batch = append(batch, x)
 		infos = append(infos, ToolInfo{Name: d.Name, Title: d.Title, Description: d.Description, Output: x.policy,
 			ReadOnly: !x.effect.write, Idempotent: d.Annotations.IdempotentHint,
-			OpenWorld: d.Annotations.OpenWorldHint == nil || *d.Annotations.OpenWorldHint})
+			OpenWorld: d.Annotations.OpenWorldHint == nil || *d.Annotations.OpenWorldHint,
+			Suggested: src.clone(), Effective: eff.clone(), Based: based})
+	}
+	if keys := words.unknown(batch); keys != nil {
+		return fail("wording names no tool of this package: %q", keys)
+	}
+	if wordErrs != nil {
+		// Each starts with the package and tool name: sorted by tool.
+		slices.SortFunc(wordErrs, func(a, b error) int { return strings.Compare(a.Error(), b.Error()) })
+		return errors.Join(wordErrs...)
+	}
+	for _, x := range batch {
+		x.hook()
 	}
 	if h.Admit != nil {
 		if err := h.Admit(pk.info, infos); err != nil {

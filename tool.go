@@ -38,7 +38,7 @@ func AddReadTool[I, O any](ep *Endpoint, t ReadTool[I, O]) error {
 	if err != nil {
 		return err
 	}
-	return ep.commit("", p)
+	return ep.commit("", p.hook())
 }
 
 // WriteTool is a typed additive write: it adds a record and never changes or
@@ -74,7 +74,7 @@ func AddWriteTool[I, O any](ep *Endpoint, t WriteTool[I, O]) error {
 	if err != nil {
 		return err
 	}
-	return ep.commit("", p)
+	return ep.commit("", p.hook())
 }
 
 // effect is a tool's declared effect, fixed by its declaration type.
@@ -161,7 +161,7 @@ func AddProjectedReadTool(ep *Endpoint, t ProjectedTool) error {
 	if err != nil {
 		return err
 	}
-	return ep.commit("", p)
+	return ep.commit("", p.hook())
 }
 
 // prepareProjected prepares t for ep; pk is nil for a direct tool.
@@ -211,12 +211,21 @@ func payloadEventID(s *jsonschema.Schema) error {
 type invoker func(ctx context.Context, req *mcp.CallToolRequest, raw json.RawMessage, args any, invalid error) (any, bool, error)
 
 // prepared is a tool ready to commit: its frozen descriptor, declared
-// effect and final handler.
+// effect, final handler and, for a packaged tool, its wording review.
 type prepared struct {
 	desc    *mcp.Tool
 	effect  effect
 	policy  output.Policy
 	handler mcp.ToolHandler
+	callee  *callee
+	review  review
+}
+
+// hook gives the tool the test hook's result check for its final
+// descriptor, once nothing will change that descriptor, and returns p.
+func (p *prepared) hook() *prepared {
+	p.callee.check = kittest.For(p.desc)
+	return p
 }
 
 // callee is everything one tool's calls need, fixed at registration.
@@ -226,7 +235,7 @@ type callee struct {
 	policy   output.Policy
 	failures Failures // its Fallback is the effective one
 	invoke   invoker
-	check    func([]byte) // the test hook's validator; nil outside tests
+	check    func([]byte) // the test hook's validator, set by hook; nil outside tests
 	// Writes only: the endpoint's write authorizer, which runs for every
 	// call before the package's Authorize.
 	write     bool
@@ -275,18 +284,20 @@ func (ep *Endpoint) prepare(t *mcp.Tool, eff effect, in, out *jsonschema.Schema,
 	if out != nil {
 		d.OutputSchema = out
 	}
-	c := &callee{name: d.Name, schema: resolved, policy: policy, failures: f, invoke: invoke, check: kittest.For(d)}
+	c := &callee{name: d.Name, schema: resolved, policy: policy, failures: f, invoke: invoke}
 	if eff.write {
 		c.write, c.writeAuth = true, ep.writes
 	}
 	if pk != nil {
 		pk.apply(c)
 	}
-	return &prepared{desc: d, effect: eff, policy: policy, handler: ep.handler(c)}, nil
+	return &prepared{desc: d, effect: eff, policy: policy, handler: ep.handler(c), callee: c}, nil
 }
 
 // commit registers prepared tools on ep, all or none: pkg names their
-// package, or is empty for one direct tool.
+// package, or is empty for one direct tool. It is the only path that adds a
+// tool to the SDK server or a record to the endpoint's catalog, which it
+// publishes for the whole batch before any Registered observer runs.
 func (ep *Endpoint) commit(pkg string, tools ...*prepared) error {
 	b := ep.b
 	b.mu.Lock()
@@ -307,12 +318,15 @@ func (ep *Endpoint) commit(pkg string, tools ...*prepared) error {
 	if pkg != "" {
 		ep.packages = append(ep.packages, pkg)
 	}
+	records := make([]*record, 0, len(tools))
 	for _, t := range tools {
 		ep.tools = append(ep.tools, t.desc.Name)
 		// The raw API, never the SDK's typed mcp.AddTool: its validation errors
 		// would reach the client as text outside the failure catalog.
 		ep.server.AddTool(t.desc, t.handler)
+		records = append(records, &record{desc: t.desc, review: t.review})
 	}
+	ep.publish(records)
 	if b.observer.Registered != nil {
 		for _, t := range tools {
 			b.observer.Registered(t.desc.Name)

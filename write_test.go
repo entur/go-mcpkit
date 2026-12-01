@@ -307,8 +307,8 @@ func TestWritePackageAdmission(t *testing.T) {
 	build := func() Package {
 		return Package{Name: "p", Owner: Owner{Team: "T", Contact: "t@example.com"}, Tools: []Tool{Read(f.typed), Write(w)}}
 	}
-	var admitted []ToolInfo
-	admit := func(_ PackageInfo, infos []ToolInfo) error { admitted = slices.Clone(infos); return nil }
+	var admitted []legacyInfo
+	admit := func(_ PackageInfo, infos []ToolInfo) error { admitted = legacy(infos); return nil }
 	if err := ep.AddPackage(build(), HostPolicy{Admit: admit}); err == nil || !strings.Contains(err.Error(), "AllowWrites") {
 		t.Errorf("without AllowWrites: %v", err)
 	}
