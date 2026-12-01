@@ -17,6 +17,7 @@ import (
 
 	"github.com/entur/go-mcpkit"
 	"github.com/entur/go-mcpkit/httpguard"
+	"github.com/entur/go-mcpkit/mcpkittest/catalogtest"
 	"github.com/entur/go-mcpkit/output"
 )
 
@@ -333,4 +334,44 @@ func Example_writeTool() {
 	// [event_id: evt-1]
 	// {"schema_version":2,"event_id":"evt-1","untrusted_data":{"status":"received"}}
 	// [Rename the harbour stop]
+}
+
+// A host owns the wording it publishes for a module's tool (ADR 0004). In a
+// test, it reads the module's suggestion and its pin, reviews it against
+// every other tool of the endpoint (here the host's own echo) and commits
+// its decision with the pin. When the module later changes its suggestion,
+// AddPackage fails until the host reviews it again. The host renders each
+// profile's catalog with catalogtest.Render and compares it with a golden.
+func Example_hostWording() {
+	suggestions, err := catalogtest.Suggestions(stopTools(nil))
+	if err != nil {
+		log.Fatal(err)
+	}
+	s := suggestions[0]
+	fmt.Printf("%s: %q, short %q\n%s\n", s.Name, s.Wording.Description, *s.Wording.Short, s.Based)
+
+	wording := map[string]mcpkit.Wording{"stop_name": {
+		Based:       "wording-v1:sha256:1010ed69f23c6e601bb4cf20786f585a8a4351dd70e91d6b79d9951e3a9e3beb",
+		Description: "Names a public-transport stop by its stop id. To repeat free text, use echo.",
+		Short:       new("Names a stop by its stop id."),
+	}}
+	for _, profile := range []mcpkit.Profile{mcpkit.ProfileDefault, mcpkit.ProfileM365} {
+		ep := newEndpoint(mcpkit.New(mcpkit.Options{}), "stops", mcpkit.PublicReadOnly("open stop data"), profile)
+		if err := ep.AddPackage(stopTools(nil), mcpkit.HostPolicy{Wording: wording}); err != nil {
+			log.Fatal(err)
+		}
+		for _, e := range ep.Catalog() {
+			fmt.Printf("profile %d: %s: %q\n", profile, e.Tool.Name, e.Tool.Description)
+		}
+		if _, err := catalogtest.Render(ep.Catalog(), profile); err != nil {
+			log.Fatal(err)
+		}
+	}
+	// Output:
+	// stop_name: "Names a public-transport stop by its id.", short "Names a stop."
+	// wording-v1:sha256:1010ed69f23c6e601bb4cf20786f585a8a4351dd70e91d6b79d9951e3a9e3beb
+	// profile 0: echo: "Echoes the text."
+	// profile 0: stop_name: "Names a public-transport stop by its stop id. To repeat free text, use echo."
+	// profile 1: echo: "Echoes the text."
+	// profile 1: stop_name: "Names a stop by its stop id."
 }

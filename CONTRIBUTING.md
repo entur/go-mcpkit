@@ -7,6 +7,7 @@ Read [AGENTS.md](AGENTS.md). Maintainer material: [doc/maintainers.md](doc/maint
 ```sh
 gofmt -l .                                   # must print nothing
 go mod tidy -diff && go -C tools mod tidy -diff
+go -C tools test ./...                       # tools, incl. the module-ZIP skill check
 go vet ./... && go test -race -shuffle=on ./...
 GOTOOLCHAIN=go1.26.0 go test ./...           # the Go floor
 GOARCH=386 go test ./...                     # 32-bit

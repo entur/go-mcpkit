@@ -7,6 +7,14 @@
 // only on purpose: on a Protected endpoint with a WritePolicy, and, for a
 // package, with HostPolicy.AllowWrites. Its annotations say so truthfully.
 //
+// A module ships a Package and suggests its tools' wording; the host admits
+// it with AddPackage and owns the wording it publishes, through
+// HostPolicy.Wording entries pinned to the suggestion it reviewed.
+// Endpoint.Catalog returns every committed tool of an endpoint for review;
+// package mcpkittest/catalogtest renders it as a golden file. The
+// skills/add-mcp-package/SKILL.md file of this module tells an agent how to
+// add a package to a host (ADR 0004).
+//
 // A Builder holds endpoints. Each endpoint has an access posture, its own
 // implementation metadata and instructions, and a locked SDK configuration:
 // tools only, with listChanged false; no logging capability; private cache
@@ -108,7 +116,8 @@ type WritePolicy struct {
 }
 
 // Endpoint is one MCP server: an SDK server the kit constructs and never
-// exposes, and the names of the tools and packages registered on it.
+// exposes, the names of the tools and packages registered on it, and their
+// committed catalog.
 type Endpoint struct {
 	b          *Builder
 	name       string
@@ -122,6 +131,11 @@ type Endpoint struct {
 	packages   []string
 	filtered   bool
 	writes     func(context.Context, string) error // nil forbids writes
+	// catalog guards records, the committed tools in registration order. It
+	// is not the builder's lock, so Catalog can run inside Admit and
+	// Registered.
+	catalog sync.Mutex
+	records []*record
 }
 
 // Endpoint adds an endpoint. name identifies it in Posture.

@@ -4,7 +4,7 @@ Date: 2026-11-30
 
 == Status
 
-Proposed for v0.4.0. It supersedes only two promises: that every tool is read-only (ADR 0002, `doc/contract.md`),
+Accepted. Implemented and shipped in v0.4.0. It supersedes only two promises: that every tool is read-only (ADR 0002, `doc/contract.md`),
 and that `packagetest.Check` covers every package. Everything else in ADR 0001 and ADR 0002 stands: one registration
 core, frozen descriptors, the envelope, `event_id` ownership, host-first failure text, the HTTP guard order and the
 module's ignorance of endpoints, identities and tokens.

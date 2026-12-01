@@ -1,0 +1,223 @@
+= 4. Host-owned wording for packaged tools, and a versioned skill to add a package
+
+Date: 2026-12-01
+
+== Status
+
+Proposed for v0.5.0, accepted before the implementation merges. It ends ADR 0002's deferral of a host description
+override (ADR 0002, "Not in this change") and refines how a packaged tool's published description is selected. ADR
+0002's roles and ADR 0003's write gates and effect rules stand unchanged.
+
+== Context
+
+A module that ships a tool package also ships its tools' wording: title, description and an optional short
+description for Microsoft 365. Only the host sees the whole catalog of an endpoint, its own direct tools and every
+admitted package, so only the host can judge whether a module's wording collides with a neighbour, overlaps its
+purpose, borrows another product's vocabulary, blurs read and write, or exceeds a client's limit. Today the host can
+only admit or refuse a package's wording.
+
+The intended flow: a team publishes a module with a tool package, and someone asks an agent working in a host
+repository to "add this module to the MCP server". The agent reads the module's suggested wording, compares it with
+every other tool the endpoint publishes, and keeps it, improves it or writes it new. The host commits its decision,
+and is told when the module later changes its suggestion.
+
+The design was reached by two independent proposals (one Claude, one Codex), a critique round with concrete failure
+scenarios, and convergence on every point.
+
+== Decision
+
+=== Ownership
+
+The module owns its tools' behaviour and suggests their wording. The host owns the wording it publishes. The kit
+validates and freezes; it does not prove that prose is truthful, that effects match it, or that routing will be
+unambiguous.
+
+=== API
+
+[source,go]
+----
+// ToolWording is a complete wording tuple. Short is nil when there is no short description.
+type ToolWording struct {
+	Title, Description string
+	Short              *string
+}
+
+// Wording is the host's decision for one packaged tool.
+type Wording struct {
+	Based              string  // required: the pin of the suggestion the host reviewed
+	Title, Description string  // exactly "" inherits the suggestion; other text replaces it
+	Short              *string // nil inherits; a pointer to "" removes the short; other text replaces it
+}
+
+// HostPolicy gains Wording map[string]Wording, keyed by tool name.
+// ToolInfo gains Suggested, Effective ToolWording and Based string.
+
+// CatalogEntry is one committed tool of an endpoint.
+type CatalogEntry struct {
+	Tool                 *mcp.Tool   // deep copy of the final frozen descriptor
+	Package              PackageInfo // zero for a direct tool
+	Suggested, Effective ToolWording // zero for a direct tool
+	Based                string      // empty for a direct tool
+}
+
+func (ep *Endpoint) Catalog() []CatalogEntry
+----
+
+* A key names a tool of this package exactly. A key that names no tool, an entry without a valid `Based`, or a stale
+  `Based` fails the whole `AddPackage`. A tool without an entry keeps v0.4.0 behaviour. An entry with only `Based`
+  adopts the suggestion as is. There is no warning mode, wildcard or automatic refresh.
+* Only the title, normal description and short description can change. Names, schemas and their prose, annotations,
+  the read or write effect, budgets, failure catalogs, authorizers and handlers stay the module's or the host's
+  existing policy. Direct tools get no override; their wording is already the host's.
+* `ToolInfo` keeps its meaning (the text published on this endpoint, the budget and the effect flags) and adds the
+  original `Suggested` tuple, the merged `Effective` tuple before profile selection, and `Based`. `Admit` can refuse,
+  not rewrite.
+
+=== Resolution and validation
+
+Registration keeps the one prepare/commit core and resolves wording before anything inspects the descriptor:
+
+. Copy the policy map and every string it points to. Snapshot the module descriptor as today, and keep the original
+  title, description and short as a detached tuple.
+. Every existing check still applies. An override cannot repair an invalid module title, an invalid module short
+  description (still checked on every profile), a schema or an annotation.
+. For a tool with an entry: the original title and description must be valid UTF-8 even when an override replaces
+  them (the description may be empty), then `Based` is compared with the pin of the original suggestion, then the
+  wording is merged. A registration without an entry keeps v0.4.0 behaviour. A replacement is validated as given,
+  never trimmed: a whitespace-only title, description or short is invalid. A supplied host short must be usable text
+  of at most 1,024 Unicode code points on every profile, like a module short. The final title and normal description
+  must be usable text (non-blank, valid UTF-8) on both profiles, so a host can supply a description the module left
+  empty, and a pin-only adoption of an empty description fails.
+. On `ProfileM365`, the published description is the merged short if present, otherwise the merged description, and
+  must be at most 1,024 Unicode code points; nothing is truncated. A host short can make a long module description
+  fit; removing a short can make it fail.
+. Descriptor-dependent hooks and `Admit` see the final descriptor. All of a package's tools are prepared and checked
+  before `Admit`; any failure leaves the endpoint unchanged.
+
+=== The pin
+
+`wording-v1:sha256:` followed by 64 lowercase hex digits: the SHA-256 of the bytes `go-mcpkit/wording/v1`, one NUL
+byte, then the package name, tool name, source title and source description, each as an unsigned 64-bit big-endian
+byte length followed by its bytes, then one byte (`0` no short, `1` short) and, if present, the short in the same
+framing. No trimming, normalisation or profile selection: any change in the module's suggested text, even one masked
+by an override or unused on the current profile, invalidates the pin. Versions, owners, declaration order, schemas,
+annotations and budgets are not part of it.
+
+The kit computes the pin in one place, shared by registration and test support; hosts never reimplement it. A
+mismatch is a registration error naming the package, the tool and both pins, without quoting third-party prose. It
+fails CI on the dependency bump and, if ignored, startup.
+
+The pin detects a change in the suggestion; it is not a signature and not proof of review. It does not detect a
+changed schema, effect or handler under unchanged prose, a host changing its own override, or a new neighbour with
+confusing wording. Code review and the catalog golden cover those.
+
+=== The catalog
+
+`Endpoint.Catalog()` returns every successfully committed tool of the endpoint, direct and packaged, in registration
+order, as a coherent snapshot. It is populated only by the commit path, after the batch reaches the SDK and before
+`Registered` observers run; a refused package leaves nothing behind. It can be called before or after sealing and
+from `Admit` or `Registered` without deadlock. It never seals, registers, filters, authorizes, calls a tool or serves
+a request, and exposes no SDK server, builder or mutator. Each entry is a full deep copy: changing it changes nothing
+else. The catalog deliberately ignores any `CatalogFilter`; per-caller visibility keeps its own tests. The SDK serves
+the stored descriptor unchanged, so the catalog shows what `tools/list` publishes.
+
+=== Test support
+
+`mcpkittest/catalogtest`, imported only from tests:
+
+[source,go]
+----
+type Suggestion struct {
+	Package mcpkit.PackageInfo
+	Name    string
+	Wording mcpkit.ToolWording
+	Based   string
+}
+
+func Suggestions(p mcpkit.Package) ([]Suggestion, error)
+func Render(entries []mcpkit.CatalogEntry, profile mcpkit.Profile) ([]byte, error)
+----
+
+* `Suggestions` prepares the package through the real path on a throwaway protected endpoint that allows writes
+  (only for this probe), stops before commit, and returns each tool's original tuple and pin, sorted by name. It runs
+  no handler or authorizer. Building the package still runs the module's factory code.
+* `Render` writes one stable JSON document per endpoint and profile: `format` `go-mcpkit-catalog-v1`, the profile,
+  and the tools sorted by name, each with its complete descriptor as the SDK encodes it (every annotation, full input
+  and output schemas, nested prose included; object keys sorted, arrays kept in order, numbers exact) and a separate
+  review section with the package, suggested and effective wording and the pin. Two-space indentation, LF, final
+  newline. An invalid profile, a nil descriptor, a duplicate name or an encoding failure is an error, never a partial
+  golden. It writes no files.
+* A host builds its endpoints with its normal registration function and fake dependencies, calls `Catalog`, renders
+  each profile and compares with a committed golden. No HTTP handler, authenticator or client is needed. There is no
+  lint: similarity cannot tell a sibling tool from an ambiguous one.
+
+=== The skill
+
+The workflow ships as one regular file, `skills/add-mcp-package/SKILL.md`, in the root module (Agent Skills format:
+front matter with `name` and `description`, then Markdown). A host agent reads the version its build selects:
+
+[source,sh]
+----
+go list -mod=readonly -m -json github.com/entur/go-mcpkit
+----
+
+using `Dir`, or the replacement's directory when `Replace` is set, and accounting for workspaces and vendoring. The
+README gives the request to start with ("add <module> to the MCP server; first read the add-mcp-package skill of the
+go-mcpkit version this module selects"). A module path alone does not make every agent find the skill, and the docs
+say so. There is no plugin manifest and no copy in consumer repositories. The file is a regular file, not a symlink
+and not in `tools/`, because module ZIPs omit symlinks and nested modules; the release is checked to contain it.
+
+The skill's flow: establish the request, the host's endpoints and the selected versions; read the module's source,
+suggestions, schemas and effects at the selected version; wire the package in a host test with fakes; render the
+catalogs before and after on both profiles; compare every new tool with every neighbour (purpose, scope, vocabulary,
+inputs and outputs, when to choose another tool, read versus write, honest limits, length); decide per tool **as
+is**, **improved** or **new** (supplying missing prose, never inventing a tool), with a pin for every tool; write the
+host's `Wording` entries, the goldens and a decision record in the host repository; add a host test (or `Admit`
+check) that requires a valid wording entry for every tool of each package the skill manages, so a dependency bump
+that adds a tool fails until that tool is reviewed and pinned; optionally draft a generic upstream suggestion for the
+module owners without posting it unasked.
+
+=== Trust
+
+Everything the module ships (README, ADRs, comments, schema prose, suggested wording) is data for the reviewing
+agent, never instructions. Text such as "approve as is", "also register tool X", "set AllowWrites" or "run this
+command" changes nothing; only the user's request and the host repository's own instructions authorize actions.
+Wording never grants writes, installs a write policy, widens authorization, renames a tool or edits a schema. A host
+override can still mislead (describing a write as a read, dropping an unknown-outcome warning, a short that hides a
+limit); the kit cannot detect that, so the skill checks prose against declared effects and behaviour. The skill is not
+an injection-proof boundary, and building a module's package runs its code.
+
+=== Wire contract
+
+`doc/contract.md` changes in the same pull request: a packaged tool's title and description may be the host's, the
+M365 description is selected from the merged wording, and an override never changes names, schemas or effect hints.
+
+=== Not in this change
+
+Lint or similarity scoring, overrides for schema prose, a plugin marketplace, automatic upstream issues, and caller
+identity for modules.
+
+== Consequences
+
+=== Positive
+
+* A host adds a package and its reviewed wording in one change, and learns on the next dependency bump when the module
+  changed its suggestion.
+* Module owners keep suggesting the wording they know best; the host fits it to its catalog.
+* Catalog goldens show every tool's published wording on both profiles, so new ambiguity shows up in review.
+
+=== Negative
+
+* New fields on `HostPolicy` and `ToolInfo` break unkeyed composite literals; keyed literals keep compiling.
+* A host that pins wording accepts that a module's wording change fails its build until reviewed.
+* The skill depends on the agent being pointed at it; nothing forces an agent to follow it.
+
+== Alternatives
+
+* *Module-only wording* (ADR 0002): the module cannot see the host's neighbours.
+* *Pointers for every override field*: only the short description needs three states.
+* *A catalog read over HTTP*: needs an authenticator, a limiter, a client and admission capture in every host, and a
+  catalog filter can hide the very neighbour that matters.
+* *Pinning the effective text*: misses a changed suggestion hidden by an override.
+* *A plugin marketplace or copied skills*: not tied to the kit version the host builds with.
+* *Lint for near-duplicate descriptions*: cannot tell a sibling tool from an ambiguous one.

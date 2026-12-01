@@ -181,11 +181,11 @@ func TestAddPackageRefusals(t *testing.T) {
 // what is served.
 func TestAddPackageIsFrozen(t *testing.T) {
 	var registered []string
-	var admitted [][]ToolInfo
+	var admitted [][]legacyInfo
 	b := New(Options{Observer: Observer{Registered: func(name string) { registered = append(registered, name) }}})
 	f := newFixture(new([]string))
 	f.host.Admit = func(_ PackageInfo, infos []ToolInfo) error {
-		admitted = append(admitted, slices.Clone(infos))
+		admitted = append(admitted, legacy(infos))
 		infos[0].Name = "changed"
 		return nil
 	}
