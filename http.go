@@ -2,6 +2,7 @@ package mcpkit
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -64,7 +65,8 @@ type HTTPOptions struct {
 // execution order: Recover, SecurityHeaders, BeforeMux, Mux; each MCP route
 // runs BeforeGuards, StreamWriteDeadline, LimitBody, the endpoint's Access
 // wrapper, the shared subject limiter (Protected routes), AfterLimit and the
-// stateless JSON-response transport. An error before sealing (a refused
+// stateless JSON-response transport, which sees the configured route path in
+// a private context value. An error before sealing (a refused
 // option or route conflict) leaves the builder open; discard Mux then.
 func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 	if opts.BodyBytes <= 0 || opts.WriteDeadline <= 0 {
@@ -101,6 +103,8 @@ func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 		// contract independent of the SDK's default (30 s since v1.9.0).
 		var h http.Handler = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return ep.server },
 			&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, StreamKeepAlive: -1})
+		// The configured route, innermost: approval binds it (ADR 0005).
+		h = withRoute(r.Path, h)
 		if r.AfterLimit != nil {
 			h = r.AfterLimit(h)
 		}
@@ -123,6 +127,22 @@ func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 		root = opts.BeforeMux(root)
 	}
 	return httpguard.Recover(opts.OnPanic, httpguard.SecurityHeaders(root)), nil
+}
+
+type routeKey struct{}
+
+// withRoute gives every request the configured route path it matched, in a
+// private context value; it is not a guard and refuses nothing.
+func withRoute(route string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), routeKey{}, route)))
+	})
+}
+
+// routeFrom returns the configured route path of a request Handler served.
+func routeFrom(ctx context.Context) (string, bool) {
+	route, ok := ctx.Value(routeKey{}).(string)
+	return route, ok
 }
 
 // handle returns ServeMux's conflict panic as an error (it changes nothing first).

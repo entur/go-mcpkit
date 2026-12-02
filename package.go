@@ -39,9 +39,14 @@ type Package struct {
 // Tool is one tool of a package, built only by Read, Projected or Write; the
 // zero Tool is refused.
 type Tool struct {
-	prepare func(*Endpoint, *packaged) (*prepared, error)
-	short   *string
+	prepare  func(*Endpoint, *packaged) (*prepared, error)
+	short    *string
+	approval bool
 }
+
+// RequiresApproval reports whether t is a write declared with Prepare, which
+// registers only on an endpoint whose WritePolicy has Approval.
+func (t Tool) RequiresApproval() bool { return t.approval }
 
 // Read declares a typed tool. Its payload must not declare a top-level
 // event_id: the envelope's event_id is the host's.
@@ -60,7 +65,8 @@ func Projected(t ProjectedTool) Tool {
 // write registers only on an endpoint with a WritePolicy and with
 // HostPolicy.AllowWrites.
 func Write[I, O any](t WriteTool[I, O]) Tool {
-	return Tool{prepare: func(ep *Endpoint, pk *packaged) (*prepared, error) { return prepareWrite(ep, t, pk) }}
+	return Tool{prepare: func(ep *Endpoint, pk *packaged) (*prepared, error) { return prepareWrite(ep, t, pk) },
+		approval: t.Prepare != nil}
 }
 
 // WithShortDescription returns a copy that uses text on a ProfileM365
@@ -86,6 +92,9 @@ type ToolInfo struct {
 	// OpenWorld is the effective openWorldHint: true when the descriptor
 	// leaves it out.
 	OpenWorld bool
+	// RequiresApproval is true for a write declared with Prepare: every
+	// call is confirmed in the client before its effect (ADR 0005).
+	RequiresApproval bool
 	// Suggested is the module's own wording, the same on every profile, and
 	// Effective the wording after the host's Wording entry, before the
 	// ProfileM365 selection; without an entry the two are equal.
@@ -219,7 +228,7 @@ func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error {
 		x.review = review{info: pk.info, suggested: src, effective: eff, based: based}
 		batch = append(batch, x)
 		infos = append(infos, ToolInfo{Name: d.Name, Title: d.Title, Description: d.Description, Output: x.policy,
-			ReadOnly: !x.effect.write, Idempotent: d.Annotations.IdempotentHint,
+			ReadOnly: !x.effect.write, Idempotent: d.Annotations.IdempotentHint, RequiresApproval: x.effect.approval,
 			OpenWorld: d.Annotations.OpenWorldHint == nil || *d.Annotations.OpenWorldHint,
 			Suggested: src.clone(), Effective: eff.clone(), Based: based})
 	}
@@ -237,6 +246,11 @@ func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error {
 	if h.Admit != nil {
 		if err := h.Admit(pk.info, infos); err != nil {
 			return fmt.Errorf("mcpkit: package %q: not admitted: %w", p.Name, err)
+		}
+	}
+	for _, x := range batch {
+		if err := x.finish(); err != nil {
+			return err
 		}
 	}
 	return ep.commit(p.Name, batch...)

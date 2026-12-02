@@ -5,7 +5,10 @@
 //
 // Tools are read-only by default. An additive write (WriteTool) is served
 // only on purpose: on a Protected endpoint with a WritePolicy, and, for a
-// package, with HostPolicy.AllowWrites. Its annotations say so truthfully.
+// package, with HostPolicy.AllowWrites. Its annotations say so truthfully. A
+// write declared with Prepare is served only where the WritePolicy has an
+// Approval: each call first has the client confirm its exact content (ADR
+// 0005), a client-attested confirmation, never proof that a person saw it.
 //
 // A module ships a Package and suggests its tools' wording; the host admits
 // it with AddPackage and owns the wording it publishes, through
@@ -27,6 +30,7 @@ package mcpkit
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -102,6 +106,14 @@ type EndpointOptions struct {
 	Writes *WritePolicy
 }
 
+// name is the profile's name in approval bindings and catalog renderings.
+func (p Profile) name() string {
+	if p == ProfileM365 {
+		return "m365"
+	}
+	return "default"
+}
+
 // WritePolicy is an endpoint's consent to serve write tools. The endpoint
 // keeps a copy.
 type WritePolicy struct {
@@ -112,7 +124,13 @@ type WritePolicy struct {
 	// fallback, never module text; a direct write with its own catalog.
 	// Authentication says who calls; Authorize decides whether that caller
 	// may write. Model arguments and descriptor hints are never approval.
+	// With Approval it runs in every round of a call.
 	Authorize func(ctx context.Context, tool string) error
+	// Approval, when set, requires every write on the endpoint to declare
+	// WriteTool.Prepare, and has the client confirm each call's exact
+	// content before its effect (ADR 0005). Nil keeps ADR 0003's
+	// host-managed mode, where a Prepare write is refused.
+	Approval *Approval
 }
 
 // Endpoint is one MCP server: an SDK server the kit constructs and never
@@ -131,6 +149,8 @@ type Endpoint struct {
 	packages   []string
 	filtered   bool
 	writes     func(context.Context, string) error // nil forbids writes
+	approval   *approvalPolicy                     // nil: no Prepare write
+	implBytes  int                                 // the encoded implementation
 	// catalog guards records, the committed tools in registration order. It
 	// is not the builder's lock, so Catalog can run inside Admit and
 	// Registered.
@@ -161,8 +181,15 @@ func (b *Builder) Endpoint(name string, opts EndpointOptions) (*Endpoint, error)
 		return fail("writes are served only on a Protected endpoint")
 	}
 	var writes func(context.Context, string) error
+	var approval *approvalPolicy
 	if opts.Writes != nil {
 		writes = opts.Writes.Authorize
+		if a := opts.Writes.Approval; a != nil {
+			var err error
+			if approval, err = freezeApproval(a); err != nil {
+				return fail(err.Error())
+			}
+		}
 	}
 	so := &mcp.ServerOptions{
 		Instructions: opts.Instructions.text,
@@ -185,6 +212,10 @@ func (b *Builder) Endpoint(name string, opts EndpointOptions) (*Endpoint, error)
 	if err != nil {
 		return fail(err.Error())
 	}
+	implJSON, err := json.Marshal(&impl)
+	if err != nil {
+		return fail(err.Error())
+	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -195,7 +226,8 @@ func (b *Builder) Endpoint(name string, opts EndpointOptions) (*Endpoint, error)
 		return fail("duplicate name")
 	}
 	ep := &Endpoint{b: b, name: name, access: opts.Access, profile: opts.Profile, schemaText: opts.SchemaText,
-		content: opts.Content, contentOpt: co, server: mcp.NewServer(&impl, so), writes: writes}
+		content: opts.Content, contentOpt: co, server: mcp.NewServer(&impl, so), writes: writes, approval: approval,
+		implBytes: len(implJSON)}
 	b.endpoints = append(b.endpoints, ep)
 	return ep, nil
 }

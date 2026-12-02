@@ -16,6 +16,7 @@ Every server built with the kit behaves the same on the wire. The normative desc
 - A call that fails inside a registered tool returns one of its fixed error texts, chosen at registration; an error's own text is never rendered. SDK protocol errors (an unknown tool name, say) are JSON-RPC errors.
 - The transport is stateless with JSON responses. Tools by default (prompts, resources and completions are opt-in content), `listChanged: false`, no logging capability, `private` cache scope on every cacheable result.
 - Tools are read-only by default, and their descriptors and schemas are frozen at registration. An additive write (`WriteTool`) is served only on a `Protected` HTTP endpoint with a `WritePolicy` whose authorizer runs on every write call, and, for a package, only with `HostPolicy.AllowWrites` ([ADR 0003](doc/adr/0003-write-tools.adoc)). Its annotations say `readOnlyHint: false`, `destructiveHint: false` and its declared `idempotentHint`. A failed write is never proof that nothing was written.
+- A write declared with `Prepare` instead of `Handle` needs approval of its exact content: it is served only on an endpoint whose `WritePolicy` has an `Approval`, and each call first asks the client, through a 2026-07-28 multi-round-trip form elicitation, to confirm the exact review text before the prepared plan commits ([ADR 0005](doc/adr/0005-write-approval.adoc)). This is client-attested confirmation, never proof that a person saw the text.
 - Each endpoint states an access posture and a reason: `Protected` (HTTP behind the application's authentication), `PublicReadOnly`, or `LocalProcess` (stdio only). The zero value is refused.
 - HTTP guards run in a fixed order: panic recovery, security headers, write deadline, body cap, authentication, subject rate limit, transport.
 - `enturauth` makes a `Protected` endpoint an OAuth resource server for one Entur Auth0 issuer; the bearer never reaches a tool handler.
@@ -104,7 +105,7 @@ The skill tells the agent to locate that version with `go list -mod=readonly -m 
 | `httpguard` | The HTTP guards `Handler` composes, for use on their own |
 | `enturauth` | OAuth resource server for Entur's Auth0 tenants: RFC 9068 token validation for a `Protected` endpoint, RFC 9728 metadata |
 | `mcpkittest` | Test helpers; import only from `_test.go` files |
-| `mcpkittest/packagetest` | Checks a module's tool package on both descriptor profiles, the way a host serves it (`CheckWrites` for a package with writes); import only from `_test.go` files |
+| `mcpkittest/packagetest` | Checks a module's tool package on both descriptor profiles, the way a host serves it (`CheckWrites` for a package with writes, `CheckApprovedWrites` for approval-required writes); import only from `_test.go` files |
 | `mcpkittest/catalogtest` | A package's suggested wording and pins, and an endpoint's catalog rendered as a golden; import only from `_test.go` files |
 | `mcpkittest/enturauthtest` | An in-memory Auth0 stand-in that mints test tokens; import only from `_test.go` files |
 

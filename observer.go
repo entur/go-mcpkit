@@ -25,7 +25,9 @@ type Observer struct {
 	// or the issuer returned an invalid token.
 	PackFailed func(context.Context, PackFailure)
 	// Recovered fires when the issuer, a write policy's or package's
-	// Authorize, a handler or result packing panicked; the call then answers the effective fallback text.
+	// Authorize, an approval callback (Principal, TrustClient, Prepare,
+	// Commit), a handler or result packing panicked; the call then answers
+	// the effective fallback text.
 	Recovered func(context.Context, Recovery)
 }
 
@@ -42,6 +44,9 @@ type Start struct {
 	// when the request carried no parameters.
 	InputBytes int
 	HasInput   bool
+	// Continuation reports that the request carries requestState or
+	// inputResponses: unverified request shape, never approval.
+	Continuation bool
 }
 
 // Completion describes a finished call.
@@ -58,7 +63,8 @@ type Completion struct {
 	EventID  string
 	Duration time.Duration
 	// OutputBytes is the length of the result's single text content: the
-	// envelope or the failure text. HasOutput reports whether a result was
+	// envelope or the failure text; 0 for a challenge, which carries no
+	// content. HasOutput reports whether a result was
 	// produced; since panics are recovered it is false only when the handler's
 	// goroutine exited through runtime.Goexit.
 	OutputBytes int
@@ -66,6 +72,17 @@ type Completion struct {
 	// IsError is the response's status. For a write it is not proof that
 	// nothing was written.
 	IsError bool
+	// Approval is how far the call got through the approval gate of a
+	// Prepare write. A challenge completes with HasOutput true, IsError
+	// false, OutputBytes 0 and ApprovalRequested.
+	Approval ApprovalStep
+	// HandlerStarted reports that Handle, a projected handler or a plan's
+	// Commit was entered; it never proves that anything was persisted.
+	HandlerStarted bool
+	// ApprovalOf is the event_id of the call that issued the challenge this
+	// call redeemed, reported only once the challenge's outer tag verified;
+	// empty when that call had no token.
+	ApprovalOf string
 }
 
 // PackFailure describes a result that could not be packed, or an invalid
