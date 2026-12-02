@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -908,10 +909,13 @@ func (s *scanner) number() error {
 }
 
 // exactTree decodes arguments that passed checkArguments for schema
-// validation without float64 loss for integers: an integer lexeme that fits
-// int64 or uint64 is kept exactly; every other number becomes the float64 a
-// typed decode yields, and one that overflows it is refused. The schema
-// library types a json.Number as a string, so it cannot hold numbers itself.
+// validation, with every number exact or refused (ADR 0005, "Arguments"): an
+// integer lexeme is kept as the int64 or uint64 it is exactly, and refused
+// beyond 64 bits; any other lexeme is kept as its float64 only when that
+// float64 equals it exactly, and refused otherwise (0.1, 1e-400, 1e400,
+// 1.0000000000000000001). Validation on the tree is then lossless for every
+// accepted number. The schema library types a json.Number as a string, so the
+// tree cannot hold the lexemes themselves.
 func exactTree(raw []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -938,20 +942,31 @@ func exactNumbers(v any) (any, error) {
 			}
 		}
 	case json.Number:
-		s := string(x)
-		if !strings.ContainsAny(s, ".eE") {
-			if i, err := strconv.ParseInt(s, 10, 64); err == nil {
-				return i, nil
-			}
-			if u, err := strconv.ParseUint(s, 10, 64); err == nil {
-				return u, nil
-			}
-		}
-		f, err := strconv.ParseFloat(s, 64)
-		if err != nil && (math.IsInf(f, 0) || !errors.Is(err, strconv.ErrRange)) {
-			return nil, errArguments
-		}
-		return f, nil
+		return exactNumber(string(x))
 	}
 	return v, nil
+}
+
+// exactNumber returns the exact value of a number lexeme that passed the
+// token and exponent bounds, or errArguments. Big-number parsing is bounded by
+// those bounds: at most 128 bytes and an exponent within ±1,024.
+func exactNumber(s string) (any, error) {
+	if !strings.ContainsAny(s, ".eE") {
+		if i, err := strconv.ParseInt(s, decimal, 64); err == nil {
+			return i, nil
+		}
+		if u, err := strconv.ParseUint(s, decimal, 64); err == nil {
+			return u, nil
+		}
+		return nil, errArguments // an integer beyond 64 bits
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if (err != nil && !errors.Is(err, strconv.ErrRange)) || math.IsInf(f, 0) || math.IsNaN(f) {
+		return nil, errArguments
+	}
+	exact, ok := new(big.Rat).SetString(s)
+	if !ok || exact.Cmp(new(big.Rat).SetFloat64(f)) != 0 {
+		return nil, errArguments // rounded, underflowed or not representable
+	}
+	return f, nil
 }

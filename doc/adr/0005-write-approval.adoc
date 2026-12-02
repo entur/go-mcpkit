@@ -230,11 +230,22 @@ The declaration is the client's claim, verified only by the host's conformance t
 * without invalid UTF-8 or unpaired surrogate escapes, and without trailing data;
 * nested at most 64 deep.
 
-They are schema-validated on a lossless tree, numbers as `json.Number`. Number tokens are at most 128 bytes and their
-explicit decimal exponent has absolute magnitude at most 1,024 (`-1024 <= exponent <= 1024`). Both bounds are enforced
-on the raw numeric lexeme, with overflow-safe bounded parsing, before schema validation or arbitrary-precision
-conversion. Larger magnitudes, huge negative exponents included, are invalid input (`output.ErrInvalidArgument`), as
-is every other failure here.
+Number tokens are at most 128 bytes and their explicit decimal exponent has absolute magnitude at most 1,024
+(`-1024 <= exponent <= 1024`). Both bounds are enforced on the raw numeric lexeme, with overflow-safe bounded parsing,
+before schema validation or arbitrary-precision conversion. Larger magnitudes, huge negative exponents included, are
+invalid input (`output.ErrInvalidArgument`), as is every other failure here.
+
+**Numbers: exact or refused (v1).** After those bounds and before schema validation, every number is checked on its
+raw lexeme. It is accepted only if:
+
+* it is an integer exactly representable as `int64` or `uint64`, and is then validated as that integer; or
+* its `float64` conversion is exact (the lexeme's rational value equals that of the `float64`), and it is then
+  validated as that `float64`.
+
+Every other number is invalid input before `Prepare`: one that rounds (`0.1`, `1.0000000000000000001`), underflows
+(`1e-400`), overflows (`1e400`) or is an integer beyond 64 bits (`123456789012345678901234567890`). Schema validation
+of every accepted number is therefore lossless, and a non-integral value can never pass an `integer` schema by
+rounding. A later ADR may add exact decimal validation.
 
 **Binding.** The binding covers `SHA-256` of the raw argument bytes the kit validates and decodes. A retry with
 reordered keys or different whitespace is a mismatch, by design. The go-sdk client resends the same arguments, and a
@@ -519,7 +530,10 @@ toolchain and `GOTOOLCHAIN=go1.26.0`, with race, shuffle and 32-bit runs.
    * Raw arguments, including reordered keys and whitespace.
 7. **Arguments.** Nested duplicates (a later member replacing an earlier object, which a typed decode would merge),
    escaped-equal names, invalid Unicode, trailing data, depth, number tokens, exponents at both signs of the boundary
-   and oversized or overflowing exponent spellings, and values beyond 2^53.
+   and oversized or overflowing exponent spellings, and values beyond 2^53. Numbers through `Handler`, with a custom
+   decoder that accepts any spelling for an integer field: `1.0000000000000000001`, `1e-400`, `0.1` and integers
+   beyond 64 bits are refused before `Prepare`; `1e0`, `1.5`, `-0`, `9007199254740993` and `18446744073709551615` are
+   accepted exactly.
 8. **State.**
    * Every field and tag; truncation, oversize and non-canonical base64; an unknown or retired key; constant-time
      comparison.
@@ -602,6 +616,10 @@ writes.
 * *A strict argument normaliser in v1.* It is new security-critical parsing, with its own differential risks: decoded
   versus escaped names, typed merging of duplicates, number spelling. A sound version is specified as the follow-up,
   adopted only if a target client fails the byte-identical resend.
+* *Exact schema validation of every number in v1.* The pinned schema library types a `json.Number` as a string, so
+  exact decimal validation would need a second, numeric-aware schema validator in the kit. That is too much security
+  surface for v1. The kit refuses every number it cannot represent exactly instead (see "Arguments"); a later ADR may
+  add exact decimal validation.
 * *A render-only `Confirm` beside `Handle`.* Preparing again before the sink could commit a record from another
   snapshot than the one approved, and a host could silently leave the callback unused.
 * *A fallback to host policy for clients that cannot answer.* It would be configured as "allow" and the approval

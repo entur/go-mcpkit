@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,6 +61,26 @@ type draft struct {
 type noteOut struct {
 	Saved string   `json:"saved"`
 	Many  []string `json:"many,omitempty"`
+}
+
+// packErrors are receipt encoding failures that follow a successful save:
+// each matches "too large" and an approval class, or an approval class only.
+var packErrors = map[string]error{
+	"pack-join-unavailable": errors.Join(output.ErrResultTooLarge, ErrApprovalUnavailable),
+	"pack-join-declined":    errors.Join(output.ErrResultTooLarge, ErrApprovalDeclined),
+	"pack-join-invalid":     errors.Join(output.ErrResultTooLarge, ErrApprovalInvalid),
+	"pack-wrap-declined":    fmt.Errorf("encode: %w (%w)", output.ErrResultTooLarge, ErrApprovalDeclined),
+	"pack-nested-invalid":   fmt.Errorf("encode: %w", errors.Join(fmt.Errorf("size: %w", output.ErrResultTooLarge), ErrApprovalInvalid)),
+	"pack-only-invalid":     fmt.Errorf("encode: %w", ErrApprovalInvalid),
+}
+
+// MarshalJSON fails for the receipts packErrors names.
+func (n noteOut) MarshalJSON() ([]byte, error) {
+	if err, ok := packErrors[n.Saved]; ok {
+		return nil, err
+	}
+	type plain noteOut
+	return json.Marshal(plain(n))
 }
 
 // noteSink is a module's fake: it records preparations and commits, and
@@ -970,14 +991,16 @@ func TestApprovalArguments(t *testing.T) {
 		{"depth 64", nested(64), true, true},
 		{"depth 65", nested(65), false, true},
 		{"exponent 1024", `{"text":"x","extra":0e1024}`, true, true},
-		{"exponent -1024", `{"text":"x","extra":1e-1024}`, true, true},
+		{"exponent -1024", `{"text":"x","extra":0e-1024}`, true, true},
+		{"underflow at -1024", `{"text":"x","extra":1e-1024}`, true, true},
 		{"exponent +1024 padded", `{"text":"x","extra":0E+0001024}`, true, true},
 		{"exponent 1025", `{"text":"x","extra":0e1025}`, false, true},
 		{"exponent -1025", `{"text":"x","extra":1e-1025}`, false, true},
 		{"huge negative exponent", `{"text":"x","extra":1e-999999}`, false, true},
 		{"overflowing exponent", `{"text":"x","extra":1e99999999999999999999999}`, false, false},
-		{"token 128 bytes", `{"text":"x","extra":1` + strings.Repeat("0", 127) + `}`, true, true},
-		{"token 129 bytes", `{"text":"x","extra":1` + strings.Repeat("0", 128) + `}`, false, true},
+		{"token 128 bytes", `{"text":"x","extra":0.5` + strings.Repeat("0", 125) + `}`, true, true},
+		{"token 129 bytes", `{"text":"x","extra":0.5` + strings.Repeat("0", 126) + `}`, false, true},
+		{"inexact 1e127", `{"text":"x","extra":1` + strings.Repeat("0", 127) + `}`, true, true},
 		{"beyond int64 for an int64", `{"text":"x","n":9223372036854775808}`, true, true},
 		{"float for an integer", `{"text":"x","n":1.5}`, true, true},
 		{"unknown property", `{"text":"x","Text":"y"}`, true, true},
@@ -991,7 +1014,10 @@ func TestApprovalArguments(t *testing.T) {
 		}
 		r := f.do(acall{tool: "note", caps: formCaps, args: tc.args})
 		_, asked := r.challenge()
-		wantAsked := tc.scanner && !slices.Contains([]string{"beyond int64 for an int64", "float for an integer", "unknown property"}, tc.name)
+		// The scanner's bounds come first; exactness, the schema and the typed
+		// decode refuse the rest.
+		wantAsked := tc.scanner && !slices.Contains([]string{"beyond int64 for an int64", "float for an integer", "unknown property",
+			"underflow at -1024", "inexact 1e127"}, tc.name)
 		if asked != wantAsked || (!asked && r.literal() != "The arguments are invalid." && r.code == 0) {
 			t.Errorf("%s: asked=%v %.300s", tc.name, asked, r.body)
 		}
@@ -1002,13 +1028,15 @@ func TestApprovalArguments(t *testing.T) {
 	if err := checkArguments(bytes.Repeat([]byte(" "), maxApprovalArguments+1)); err == nil {
 		t.Error("over 64 KiB accepted")
 	}
-	// Integers keep their exact value for validation; a float64 overflow is
-	// refused, an underflow is the 0 a typed decode yields.
-	if tree, err := exactTree([]byte(`{"d":1e400}`)); err == nil {
-		t.Errorf("an overflowing float was accepted: %v", tree)
+	// Every number in the tree is exact, or the tree is refused.
+	for _, raw := range []string{`{"d":1e400}`, `{"d":1e-400}`, `{"d":0.1}`, `{"d":[1,18446744073709551616]}`, `{"d":1.0000000000000000001}`} {
+		if tree, err := exactTree([]byte(raw)); err == nil {
+			t.Errorf("an inexact number was accepted: %s → %v", raw, tree)
+		}
 	}
-	tree, err := exactTree([]byte(`{"a":9007199254740993,"b":18446744073709551615,"c":1e-400,"d":-0}`))
-	if m, _ := tree.(map[string]any); err != nil || m["a"] != int64(9007199254740993) || m["b"] != uint64(18446744073709551615) || m["c"] != 0.0 || m["d"] != int64(0) {
+	tree, err := exactTree([]byte(`{"a":9007199254740993,"b":18446744073709551615,"c":1.5,"d":-0,"e":1e0,"f":2.5e-1}`))
+	if m, _ := tree.(map[string]any); err != nil || m["a"] != int64(9007199254740993) || m["b"] != uint64(18446744073709551615) ||
+		m["c"] != 1.5 || m["d"] != int64(0) || m["e"] != 1.0 || m["f"] != 0.25 {
 		t.Errorf("exact tree: %#v %v", tree, err)
 	}
 }
@@ -1266,6 +1294,133 @@ func TestApprovalFailures(t *testing.T) {
 				t.Errorf("%s: no suffix: %s", tc.text, r.result["content"])
 			}
 		}
+	}
+}
+
+// TestApprovalPackingAfterCommit: a receipt that fails to encode after the
+// save, with an error matching an approval class (and "too large"), answers
+// the unknown-outcome fallback, never a pre-effect literal.
+func TestApprovalPackingAfterCommit(t *testing.T) {
+	for _, profile := range []Profile{ProfileDefault, ProfileM365} {
+		for _, tool := range []string{"note", "pk.note"} {
+			f := newAFX(t, afxConfig{profile: profile})
+			for text, want := range packErrors {
+				c := acall{tool: tool, args: `{"text":"` + text + `"}`}
+				_, before := f.sink.counts()
+				ch := f.ask(c)
+				r := f.redeem(c, ch, accept(ch))
+				last := f.last()
+				f.mu.Lock()
+				packs := slices.Clone(f.packs)
+				f.packs = nil
+				f.mu.Unlock()
+				_, after := f.sink.counts()
+				suffix := `\n[event_id: ` + last.EventID + `]"}]`
+				if after != before+1 || r.literal() != noteFallback || last.Approval != ApprovalGranted || !last.HandlerStarted ||
+					len(packs) != 1 || !errors.Is(packs[0].Err, want) || !strings.HasSuffix(string(r.result["content"]), suffix) {
+					t.Errorf("%s %s %s: commits %d→%d literal %q %+v packs %v content %s", profile.name(), tool, text, before, after,
+						r.literal(), last, packs, r.result["content"])
+				}
+			}
+		}
+	}
+}
+
+// expInt is an integer whose decoder accepts any number spelling, as a
+// module's custom decoder may: it relies on the kit's validation.
+type expInt int64
+
+func (n *expInt) UnmarshalJSON(b []byte) error {
+	f, err := strconv.ParseFloat(string(b), 64)
+	*n = expInt(f)
+	return err
+}
+
+type numbersIn struct {
+	N expInt  `json:"n,omitempty"`
+	F float64 `json:"f,omitempty"`
+	U uint64  `json:"u,omitempty"`
+	I int64   `json:"i,omitempty"`
+}
+
+// TestApprovalExactNumbers: a number is accepted only when it is exact as an
+// int64, a uint64 or a float64; every other number answers the invalid
+// argument text before Prepare.
+func TestApprovalExactNumbers(t *testing.T) {
+	var prepares, commits atomic.Int64
+	b := New(Options{})
+	ep, err := b.Endpoint("numbers", EndpointOptions{Implementation: mcp.Implementation{Name: "numbers"}, Access: Protected(passThrough, "test"),
+		Instructions: instructions(t), Writes: &WritePolicy{Authorize: allowWrites, Approval: &Approval{Audience: "a", Epoch: "1",
+			Question: noteQuestion, Keys: []ApprovalKey{approvalKey1}, Principal: func(context.Context) (string, error) { return "p", nil },
+			TrustClient: func(context.Context) error { return nil }}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = AddWriteTool(ep, WriteTool[numbersIn, noteOut]{Tool: &mcp.Tool{Name: "numbers", Title: "Save numbers"},
+		Output:   output.Policy{MaxEnvelopeBytes: 1024, MaxStringBytes: 256},
+		Failures: Failures{Fallback: noteFallback, Ordered: append(approvalSummaries(), Summary{Class: output.ErrInvalidArgument, Text: "invalid"})},
+		Prepare: func(_ context.Context, in numbersIn) (WritePlan[noteOut], error) {
+			prepares.Add(1)
+			text := fmt.Sprintf("n=%d f=%v u=%d i=%d", in.N, in.F, in.U, in.I)
+			return WritePlan[noteOut]{Domain: "numbers/v1", Canonical: []byte(text), Text: text, Commit: func(context.Context) (noteOut, error) {
+				commits.Add(1)
+				return noteOut{Saved: text}, nil
+			}}, nil
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := b.Handler(HTTPOptions{Routes: []Route{{Path: "/numbers", Endpoint: ep}}, BodyBytes: 1 << 20, WriteDeadline: time.Minute,
+		Limiter: httpguard.NewSubjectLimiter(rate.Inf, 1, time.Minute), Subject: func(context.Context) (string, bool) { return "p", true }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &afx{t: t, h: h, path: "/numbers"}
+	for _, args := range []string{`{"n":1.0000000000000000001}`, `{"n":1e-400}`, `{"f":0.1}`, `{"f":1e-400}`,
+		`{"u":123456789012345678901234567890}`, `{"i":-9223372036854775809}`} {
+		r := f.do(acall{tool: "numbers", caps: formCaps, args: args})
+		if r.literal() != "invalid" || prepares.Load() != 0 {
+			t.Errorf("%s: %d prepares, %s", args, prepares.Load(), r.body)
+		}
+	}
+	// 1e400 overflows the SDK's own decoding of the request: it never reaches
+	// the tool. The kit refuses it too, as every other inexact number.
+	if r := f.do(acall{tool: "numbers", caps: formCaps, args: `{"f":1e400}`}); r.code == 0 || prepares.Load() != 0 {
+		t.Errorf("1e400: %s", r.body)
+	}
+	for _, s := range []string{"1e400", "1.0000000000000000001", "1e-400", "0.1", "123456789012345678901234567890", "-1e-1024"} {
+		if v, err := exactNumber(s); err == nil {
+			t.Errorf("exactNumber(%s) = %v", s, v)
+		}
+	}
+	for args, want := range map[string]string{
+		`{"n":1e0}`:                  "n=1 f=0 u=0 i=0",
+		`{"f":1.5}`:                  "n=0 f=1.5 u=0 i=0",
+		`{"f":-0.0,"i":-0}`:          "n=0 f=-0 u=0 i=0",
+		`{"i":9007199254740993}`:     "n=0 f=0 u=0 i=9007199254740993",
+		`{"u":18446744073709551615}`: "n=0 f=0 u=18446744073709551615 i=0",
+		`{"f":0.5e-3,"n":25e-1}`:     "",
+	} {
+		c := acall{tool: "numbers", args: args}
+		r := f.do(acall{tool: "numbers", caps: formCaps, args: args})
+		ch, asked := r.challenge()
+		if want == "" {
+			// 25e-1 is the exact float 2.5: not an integer, so the schema refuses it.
+			if asked || r.literal() != "invalid" {
+				t.Errorf("%s: %s", args, r.body)
+			}
+			continue
+		}
+		if !asked || !strings.HasSuffix(ch.message, "\n```\n"+want+"\n```") {
+			t.Errorf("%s: %s", args, r.body)
+			continue
+		}
+		if got := f.redeem(c, ch, accept(ch)).saved(); got != want {
+			t.Errorf("%s: saved %q", args, got)
+		}
+	}
+	if commits.Load() != 5 {
+		t.Errorf("%d commits, want 5", commits.Load())
 	}
 }
 

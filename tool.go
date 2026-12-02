@@ -550,7 +550,9 @@ func (c *callee) respond(ctx context.Context, req *mcp.CallToolRequest, raw json
 }
 
 // packed packs a payload into the call's result. A failure answers the
-// fallback, or the catalog's "too large" text, and is reported.
+// fallback, or the catalog's "too large" text, and is reported. Packing runs
+// after the handler or commit, so a write's packing error that also matches
+// an approval class answers the fallback, never a pre-effect literal.
 func (c *callee) packed(data any, isError bool, token string) (*mcp.CallToolResult, *PackFailure) {
 	mode := pack.Promote
 	switch {
@@ -563,7 +565,7 @@ func (c *callee) packed(data any, isError bool, token string) (*mcp.CallToolResu
 	if err != nil {
 		text := c.failures.Fallback
 		if errors.Is(err, output.ErrResultTooLarge) {
-			text = c.text(err)
+			text = c.effectText(err)
 		}
 		return failure(text, token), &PackFailure{Tool: c.name, Err: err}
 	}
