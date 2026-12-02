@@ -2,6 +2,14 @@
 
 Read [AGENTS.md](AGENTS.md). Maintainer material: [doc/maintainers.md](doc/maintainers.md).
 
+## AI-generated contributions only
+
+We accept AI-generated contributions only. Hand-written human code, issues, bug-fixes, and code comments are respectfully declined.
+
+Use an AI assistant to draft your contribution. Humans choose the problem, guide the work, review the result, and remain responsible for what they submit. Contributions must still meet the review, testing, security, and documentation requirements in this guide.
+
+Documentation, translations, and discussion may combine human and AI authorship.
+
 ## Checks
 
 ```sh
