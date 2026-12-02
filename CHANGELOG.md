@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/entur/go-mcpkit/compare/v0.6.0...v0.7.0) (2026-12-02)
+
+
+### Features
+
+* approve the exact content of a write through multi-round-trip requests ([#29](https://github.com/entur/go-mcpkit/issues/29)) ([0793079](https://github.com/entur/go-mcpkit/commit/0793079ff82af3938270754c4d06472eabb7b6ba))
+
 ## [0.6.0](https://github.com/entur/go-mcpkit/compare/v0.5.0...v0.6.0) (2026-12-02)
 
 
