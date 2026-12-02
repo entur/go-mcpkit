@@ -238,12 +238,14 @@ invalid input (`output.ErrInvalidArgument`), as is every other failure here.
 **Numbers: exact or refused (v1).** After those bounds and before schema validation, every number is checked on its
 raw lexeme. It is accepted only if:
 
-* it is an integer exactly representable as `int64` or `uint64`, and is then validated as that integer; or
-* its `float64` conversion is exact (the lexeme's rational value equals that of the `float64`), and it is then
-  validated as that `float64`.
+* its exact value is an integer, whatever its spelling (`5`, `5.0`, `5e0`, `0.5e1`), that fits `int64` or `uint64`,
+  and it is then validated as that integer; or
+* its exact value is not an integer and its `float64` conversion is exact (the lexeme's rational value equals that of
+  the `float64`), and it is then validated as that `float64`.
 
-Every other number is invalid input before `Prepare`: one that rounds (`0.1`, `1.0000000000000000001`), underflows
-(`1e-400`), overflows (`1e400`) or is an integer beyond 64 bits (`123456789012345678901234567890`). Schema validation
+The classification uses the exact value, never the spelling. Every other number is invalid input before `Prepare`:
+one that rounds (`0.1`, `1.0000000000000000001`), underflows (`1e-400`), overflows (`1e400`) or is an integer beyond
+64 bits, however spelled (`123456789012345678901234567890`, `18446744073709551616.0`, `1e20`). Schema validation
 of every accepted number is therefore lossless, and a non-integral value can never pass an `integer` schema by
 rounding. A later ADR may add exact decimal validation.
 
@@ -502,7 +504,7 @@ A host that sets `Approval`:
 === Tests
 
 All tests run on both profiles, on direct and packaged writes, over `Handler` with go-sdk v1.9.0, on the current
-toolchain and `GOTOOLCHAIN=go1.26.0`, with race, shuffle and 32-bit runs.
+toolchain and `GOTOOLCHAIN=go1.27.4`, with race, shuffle and 32-bit runs.
 
 1. **Registration.** Mode exclusivity; `Prepare` without `Approval`, and `Handle` on an `Approval` endpoint, are
    refused atomically; policy and key validation and deep copies; the three literal selections are required;
@@ -533,7 +535,8 @@ toolchain and `GOTOOLCHAIN=go1.26.0`, with race, shuffle and 32-bit runs.
    and oversized or overflowing exponent spellings, and values beyond 2^53. Numbers through `Handler`, with a custom
    decoder that accepts any spelling for an integer field: `1.0000000000000000001`, `1e-400`, `0.1` and integers
    beyond 64 bits are refused before `Prepare`; `1e0`, `1.5`, `-0`, `9007199254740993` and `18446744073709551615` are
-   accepted exactly.
+   accepted exactly. Plain, `.0` and exponent spellings of the same value classify alike, around 2^53 and at the
+   `int64` and `uint64` limits, for an exact integer decoder and a `float64` field.
 8. **State.**
    * Every field and tag; truncation, oversize and non-canonical base64; an unknown or retired key; constant-time
      comparison.

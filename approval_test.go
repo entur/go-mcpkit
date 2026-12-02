@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -1036,7 +1037,7 @@ func TestApprovalArguments(t *testing.T) {
 	}
 	tree, err := exactTree([]byte(`{"a":9007199254740993,"b":18446744073709551615,"c":1.5,"d":-0,"e":1e0,"f":2.5e-1}`))
 	if m, _ := tree.(map[string]any); err != nil || m["a"] != int64(9007199254740993) || m["b"] != uint64(18446744073709551615) ||
-		m["c"] != 1.5 || m["d"] != int64(0) || m["e"] != 1.0 || m["f"] != 0.25 {
+		m["c"] != 1.5 || m["d"] != int64(0) || m["e"] != int64(1) || m["f"] != 0.25 {
 		t.Errorf("exact tree: %#v %v", tree, err)
 	}
 }
@@ -1421,6 +1422,125 @@ func TestApprovalExactNumbers(t *testing.T) {
 	}
 	if commits.Load() != 5 {
 		t.Errorf("%d commits, want 5", commits.Load())
+	}
+}
+
+// exactInt64 and exactUint64 decode any spelling of an integral value
+// exactly, as a module's decoder may; they refuse a fraction or an overflow.
+type (
+	exactInt64  int64
+	exactUint64 uint64
+)
+
+func (n *exactInt64) UnmarshalJSON(b []byte) error {
+	r, ok := new(big.Rat).SetString(string(b))
+	if !ok || !r.IsInt() || !r.Num().IsInt64() {
+		return errors.New("not an int64")
+	}
+	*n = exactInt64(r.Num().Int64())
+	return nil
+}
+
+func (n *exactUint64) UnmarshalJSON(b []byte) error {
+	r, ok := new(big.Rat).SetString(string(b))
+	if !ok || !r.IsInt() || !r.Num().IsUint64() {
+		return errors.New("not a uint64")
+	}
+	*n = exactUint64(r.Num().Uint64())
+	return nil
+}
+
+type spellingsIn struct {
+	I exactInt64  `json:"i,omitempty"`
+	U exactUint64 `json:"u,omitempty"`
+	F float64     `json:"f,omitempty"`
+}
+
+// TestApprovalIntegerSpellings: a number is classified by its exact value,
+// never its spelling. Plain, ".0" and exponent spellings of the same integer
+// are eligible alike within int64 and uint64, and refused alike beyond them,
+// for exact integer decoders and for a float64 field.
+func TestApprovalIntegerSpellings(t *testing.T) {
+	var prepares, commits atomic.Int64
+	b := New(Options{})
+	ep, err := b.Endpoint("spellings", EndpointOptions{Implementation: mcp.Implementation{Name: "spellings"}, Access: Protected(passThrough, "test"),
+		Instructions: instructions(t), Writes: &WritePolicy{Authorize: allowWrites, Approval: &Approval{Audience: "a", Epoch: "1",
+			Question: noteQuestion, Keys: []ApprovalKey{approvalKey1}, Principal: func(context.Context) (string, error) { return "p", nil },
+			TrustClient: func(context.Context) error { return nil }}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = AddWriteTool(ep, WriteTool[spellingsIn, noteOut]{Tool: &mcp.Tool{Name: "spellings", Title: "Save numbers"},
+		Output:   output.Policy{MaxEnvelopeBytes: 1024, MaxStringBytes: 256},
+		Failures: Failures{Fallback: noteFallback, Ordered: append(approvalSummaries(), Summary{Class: output.ErrInvalidArgument, Text: "invalid"})},
+		Prepare: func(_ context.Context, in spellingsIn) (WritePlan[noteOut], error) {
+			prepares.Add(1)
+			text := fmt.Sprintf("i=%d u=%d f=%v", in.I, in.U, in.F)
+			return WritePlan[noteOut]{Domain: "spellings/v1", Canonical: []byte(text), Text: text, Commit: func(context.Context) (noteOut, error) {
+				commits.Add(1)
+				return noteOut{Saved: text}, nil
+			}}, nil
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := b.Handler(HTTPOptions{Routes: []Route{{Path: "/spellings", Endpoint: ep}}, BodyBytes: 1 << 20, WriteDeadline: time.Minute,
+		Limiter: httpguard.NewSubjectLimiter(rate.Inf, 1, time.Minute), Subject: func(context.Context) (string, bool) { return "p", true }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &afx{t: t, h: h, path: "/spellings"}
+
+	eligible := map[string][]string{
+		"i=9007199254740993 u=0 f=0":      {`{"i":9007199254740993}`, `{"i":9007199254740993.0}`, `{"i":9007199254740993e0}`, `{"i":9.007199254740993e15}`, `{"i":90071992547409930e-1}`},
+		"i=9223372036854775807 u=0 f=0":   {`{"i":9223372036854775807}`, `{"i":9223372036854775807.0}`, `{"i":9.223372036854775807e18}`},
+		"i=-9223372036854775808 u=0 f=0":  {`{"i":-9223372036854775808}`, `{"i":-9223372036854775808.0}`, `{"i":-9.223372036854775808E+18}`},
+		"i=0 u=18446744073709551615 f=0":  {`{"u":18446744073709551615}`, `{"u":18446744073709551615.0}`, `{"u":1.8446744073709551615e19}`},
+		"i=0 u=0 f=9.007199254740992e+15": {`{"f":9007199254740992}`, `{"f":9007199254740992.0}`, `{"f":9.007199254740992e15}`},
+		"i=0 u=0 f=9.223372036854776e+18": {`{"f":9223372036854775808}`, `{"f":9.223372036854775808e18}`},
+		"i=0 u=0 f=1.5":                   {`{"f":1.5}`, `{"f":15e-1}`, `{"f":0.15e1}`},
+		"i=0 u=0 f=-0":                    {`{"f":-0.0}`, `{"f":-0e5}`},
+	}
+	want := 0
+	for review, spellings := range eligible {
+		for _, args := range spellings {
+			c := acall{tool: "spellings", args: args}
+			r := f.do(acall{tool: "spellings", caps: formCaps, args: args})
+			ch, asked := r.challenge()
+			if !asked || !strings.HasSuffix(ch.message, "```\n"+review+"\n```") {
+				t.Errorf("%s: %s", args, r.body)
+				continue
+			}
+			if got := f.redeem(c, ch, accept(ch)).saved(); got != review {
+				t.Errorf("%s: saved %q, want %q", args, got, review)
+			}
+			want++
+		}
+	}
+	if commits.Load() != int64(want) {
+		t.Errorf("%d commits, want %d", commits.Load(), want)
+	}
+
+	before := prepares.Load()
+	for _, args := range []string{
+		`{"i":-9223372036854775809}`, `{"i":-9223372036854775809.0}`, `{"i":-9.223372036854775809e18}`,
+		`{"i":9223372036854775808}`, `{"i":9223372036854775808.0}`,
+		`{"u":18446744073709551616}`, `{"u":18446744073709551616.0}`, `{"u":18446744073709551616e0}`, `{"u":1.8446744073709551616e19}`,
+		`{"f":18446744073709551616}`, `{"f":18446744073709551616.0}`, `{"f":1e20}`, `{"f":-1e20}`, `{"f":2e64}`,
+		`{"i":2.5}`, `{"f":0.1}`, `{"f":1.0000000000000000001}`, `{"f":1e-400}`,
+	} {
+		r := f.do(acall{tool: "spellings", caps: formCaps, args: args})
+		if r.literal() != "invalid" || prepares.Load() != before {
+			t.Errorf("%s: %d prepares, %s", args, prepares.Load()-before, r.body)
+		}
+	}
+
+	// A retry with another spelling of the same value does not match.
+	c := acall{tool: "spellings", args: `{"i":9007199254740993}`}
+	ch := f.ask(c)
+	c.args = `{"i":9007199254740993.0}`
+	if r := f.redeem(c, ch, accept(ch)); r.literal() != litInvalid || commits.Load() != int64(want) {
+		t.Errorf("respelled retry: %s", r.body)
 	}
 }
 
