@@ -1,0 +1,600 @@
+= 5. Approval of the exact content of a write, through multi-round-trip requests
+
+Date: 2026-12-02
+
+== Status
+
+Proposed. It amends ADR 0003 only where approval needs it: a write may now declare that a person must approve its
+exact content in the client before its effect, and the kit then supplies that confirmation (ADR 0003, "the kit
+supplies no confirmation service"). Every other rule of ADR 0001 to 0004 stands. Writes without approval keep ADR
+0003's behaviour exactly.
+
+== Context
+
+ADR 0003 leaves trusted approval of the exact content to the host (issue #24). Authentication says who calls; it does
+not say that a person approved the text a model sends. A host that serves a write such as a word-suggestion tool must
+build its own approval path today, or serve the write without one.
+
+The MCP 2026-07-28 revision adds multi-round-trip requests (MRTR, SEP-2322;
+https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr). A `tools/call` may answer
+`input_required` with `inputRequests`, for example a form elicitation, and an opaque `requestState`. The client
+answers and retries the call with `inputResponses` and the state echoed back. It works with stateless servers.
+
+The specification sets three server rules this design relies on:
+
+* treat `requestState` as attacker-controlled, protect its integrity and reject state that fails verification;
+* never send an input request of a kind the client has not declared in the per-request
+  `io.modelcontextprotocol/clientCapabilities`;
+* single use, where required, must be enforced server-side.
+
+go-sdk v1.9.0 implements MRTR on both sides. The kit serves stateless JSON (`http.go`), with four consequences:
+
+* For a client older than 2026-07-28, the SDK's legacy bridge would elicit through a reverse request. A stateless
+  transport cannot send one, so the call fails with SDK text outside every failure catalog.
+* A result with both content and input requests is a protocol error.
+* Nothing in the SDK binds a retry to the challenge: any arguments and any `accept` reach the handler.
+* `Completed` reads `Content[0]`, which a content-less challenge would make panic.
+
+Client support, as documented on 2026-12-02:
+
+[cols="1,3"]
+|===
+| Claude Code
+| Form and URL elicitation. It declares `elicitation` on 2026-07-28 connections, which its v2 runtime speaks (from
+v2.1.232 where flags are fetched, by default from v2.1.274). Its `Elicitation` hook can answer "without showing a
+dialog" (https://code.claude.com/docs/en/mcp, https://code.claude.com/docs/en/hooks).
+
+| Codex CLI
+| Opt-in 2026-07-28 "including … multi-round requests" since 0.147.0, through the `mcp_2026_07_28` feature
+(https://github.com/openai/codex/releases/tag/rust-v0.147.0).
+
+Elicitation depends on the approval policy: surfaced with `on-request`, rejected with `never`, and controlled by
+`mcp_elicitations` under `granular`.
+
+A form with no properties is auto-accepted when the permission prompt is auto-approved, and an automatic reviewer
+can answer (https://github.com/openai/codex/blob/main/codex-rs/codex-mcp/src/elicitation.rs).
+
+No desktop-app build is documented.
+
+| VS Code (GitHub Copilot)
+| Form and URL elicitation during an active turn. Cancelled in Autopilot, declined without an active turn
+(https://code.visualstudio.com/docs/copilot/guides/mcp-developer-guide).
+
+| Microsoft 365 Copilot
+| Declarative agents and Copilot Studio document no elicitation. Copilot's own confirmation shows the tool's
+description, not the arguments
+(https://learn.microsoft.com/en-us/microsoft-365-copilot/extensibility/plugin-confirmation-prompts).
+
+Copilot Cowork documents form mode only, with no protocol revision stated
+(https://learn.microsoft.com/en-us/copilot/cowork/cowork-elicitation-forms).
+
+| Others
+| A Microsoft MCP server guide lists VS Code, GitHub Copilot app and CLI, Claude Code and ChatGPT as able to approve
+writes that need 2026-07-28 elicitation, and the Claude web, desktop and mobile apps as not
+(https://learn.microsoft.com/en-us/graph/mcp-server/get-started#supported-clients).
+
+Any go-sdk client with an `ElicitationHandler` can answer programmatically.
+|===
+
+A documented feature is not a passing test of a given client, version or configuration.
+
+The design was reached by two independent proposals (one Claude, one Codex), two critique rounds with concrete
+failure scenarios, and the lead's rulings on four points left open.
+
+== Decision
+
+=== Declaration
+
+[source,go]
+----
+type WriteTool[I, O any] struct {
+	Tool       *mcp.Tool
+	Idempotent bool
+	Output     output.Policy
+	Failures   Failures
+	// Exactly one of Handle and Prepare is set. Handle is ADR 0003's mode.
+	Handle func(context.Context, *mcp.CallToolRequest, I) (O, error)
+	// Prepare declares that every call needs approval of its exact content.
+	// It runs once per admitted round, for validated, decoded input only. It
+	// must be deterministic for the approved proposal, detached, free of effects
+	// (no sink, quota reservation or durable audit write), and honour ctx.
+	Prepare func(context.Context, I) (WritePlan[O], error)
+}
+
+// WritePlan is one prepared effect and the content a person approves.
+type WritePlan[O any] struct {
+	// Domain names the semantic and canonicalisation version and the target
+	// (an edition or queue): non-blank, at most 256 bytes.
+	Domain string
+	// Canonical is a deterministic, complete encoding of the approved proposal,
+	// at most 32 KiB. It leaves out only incidental metadata that the module's
+	// contract declares outside the proposal, such as the attempt time or hints.
+	Canonical []byte
+	// Text is the review body: a complete, faithful rendering of Canonical and
+	// its target, at most 8 KiB (see "Display").
+	Text string
+	// Commit saves exactly this prepared record. It is the only effect, takes
+	// no client input and is entered at most once per admitted call.
+	Commit func(context.Context) (O, error)
+}
+
+type WritePolicy struct {
+	Authorize func(ctx context.Context, tool string) error // unchanged; runs every round
+	// Approval, when set, requires every write on the endpoint to declare
+	// Prepare. Nil keeps ADR 0003's host-managed mode.
+	Approval *Approval
+}
+
+type ApprovalKey struct {
+	ID     string // [A-Za-z0-9._-]{1,32}, unique in the ring
+	Secret []byte // 32 to 64 random bytes, used for nothing else
+}
+
+type Approval struct {
+	// Audience names the deployment and environment: non-blank, at most 256
+	// bytes. Never taken from a request.
+	Audience string
+	// Epoch is the host's approval-policy version: non-blank, at most 128
+	// bytes. Changing it invalidates every outstanding challenge.
+	Epoch string
+	// Keys holds 1 to 4 keys. Keys[0] signs; every key verifies.
+	Keys []ApprovalKey
+	// Principal returns the verified identity namespace of the caller: issuer,
+	// subject, organisation and OAuth client, unambiguously encoded. Non-empty,
+	// at most 1 KiB.
+	Principal func(context.Context) (string, error)
+	// TrustClient is the host's decision that this authenticated client's
+	// answer counts as approval. It must not rely on clientInfo, User-Agent or
+	// arguments.
+	TrustClient func(context.Context) error
+	// Question labels the approval checkbox: one line, at most 256 bytes.
+	Question string
+}
+
+var (
+	// Approval refusal classes, answered only before Commit (see "Failure texts").
+	ErrApprovalUnavailable = errors.New("mcpkit: approval unavailable")
+	ErrApprovalDeclined    = errors.New("mcpkit: approval declined")
+	ErrApprovalInvalid     = errors.New("mcpkit: approval invalid")
+	// ErrApprovalPlan is PackFailure.Err for a plan or question that cannot be shown.
+	ErrApprovalPlan = errors.New("mcpkit: invalid approval plan")
+)
+
+// ToolInfo gains RequiresApproval bool.
+// Start gains Continuation bool: the request carries requestState or
+// inputResponses. It is unverified request shape, never approval.
+// Completion gains Approval ApprovalStep, HandlerStarted bool and ApprovalOf string.
+
+type ApprovalStep uint8
+
+const (
+	ApprovalNone        ApprovalStep = iota // no approval here, or the call ended before the approval step
+	ApprovalRequested                       // challenge returned; nothing ran after Prepare
+	ApprovalUnsupported                     // protocol or form capability missing
+	ApprovalUntrusted                       // no principal or route, or TrustClient refused
+	ApprovalDeclined                        // decline, cancel, or the box left unticked
+	ApprovalMalformed                       // missing half, bad encoding or size, bad answer shape
+	ApprovalUnverified                      // unknown key or outer tag mismatch; not proof of an attack
+	ApprovalExpired                         // authenticated times out of range, or the round's ctx ended
+	ApprovalMismatch                        // arguments, plan or question changed
+	ApprovalGranted                         // verified acceptance; Commit entered (not proof of persistence)
+)
+----
+
+**Registration rules.**
+
+* A write sets exactly one of `Handle` and `Prepare`.
+* A `Prepare` write registers only on an endpoint whose `WritePolicy` has `Approval`. An `Approval` endpoint refuses
+  every `Handle` write, direct or packaged. A module's declaration therefore cannot be dropped by omitting a host
+  field.
+* A package is refused atomically, as in ADR 0003. `HostPolicy.AllowWrites` and Protected-only writes stay.
+* The policy, the key IDs and the key bytes are deep-copied when the endpoint is created. Closures remain trusted
+  dependencies.
+* No descriptor changes: no hint, schema or `_meta`.
+
+=== Ownership
+
+**The module** supplies the plan:
+* what is approved (`Domain`, `Canonical`), how it reads (`Text`), and the commit of exactly that record;
+* a review text that renders everything `Commit` persists from the proposal, including its target.
+
+**The host** supplies:
+* the question (`Question`);
+* the tool's published title, its own or the module's under ADR 0004;
+* the refusal texts, the keys, `Audience`, `Epoch`, the principal, the client-trust decision and the sink.
+
+**The kit** supplies only:
+* delimiters, the form, the binding, the gate and the observations;
+* no user-facing words.
+
+=== Capability gate
+
+On every round, before `Prepare`:
+* the kit reads `req.ProtocolVersion()` and `req.ClientCapabilities()`;
+* the protocol version must be exactly `2026-07-28`, and the client must declare form elicitation:
+  `Elicitation != nil` and either `Form != nil` or `URL == nil`.
+
+Otherwise the call ends with `ErrApprovalUnavailable`.
+* The kit never returns input requests to a client that fails this test, and never calls the legacy bridge.
+* Neither a profile nor a product name decides.
+* A later revision is added only by review.
+
+The declaration is the client's claim, verified only by the host's conformance tests.
+
+=== Arguments
+
+**Validation.** For a `Prepare` write, the arguments must be:
+* at most 64 KiB;
+* without duplicate member names at any depth, compared after decoding;
+* without invalid UTF-8 or unpaired surrogate escapes, and without trailing data;
+* nested at most 64 deep.
+
+They are schema-validated on a lossless tree, numbers as `json.Number`, with number tokens of at most 128 bytes and a
+decimal exponent of at most 1,024. A failure is invalid input (`output.ErrInvalidArgument`).
+
+**Binding.** The binding covers `SHA-256` of the raw argument bytes the kit validates and decodes. A retry with
+reordered keys or different whitespace is a mismatch, by design. The go-sdk client resends the same arguments, and a
+client that does not will fail its conformance test closed.
+
+Validation for `Handle` writes and reads is unchanged.
+
+=== Binding and keys
+
+**Keys.** From each key's secret the kit derives two keys:
+* `Kstate = HMAC-SHA256(Secret, "go-mcpkit/write-approval/v1/state")`;
+* `Kbind = HMAC-SHA256(Secret, "go-mcpkit/write-approval/v1/binding")`.
+
+**Fields.** `enc` writes each field as a 32-bit big-endian length followed by its bytes.
+
+----
+context     = enc("go-mcpkit/write-approval/v1", "tools/call", Audience, Epoch, endpoint name,
+                  configured route path, profile, package name or "\x00direct", tool name, Principal(ctx))
+body        = version 1 | len | key ID | issued u64 | expires u64 | nonce[16] | len | parent event_id[0..128]
+              | binding tag[32]
+binding tag = HMAC(Kbind,  enc(context, SHA-256(raw arguments), Domain, Canonical,
+                               the serialised ElicitParams (message and requestedSchema),
+                               input-request ID, nonce, issued, expires, parent event_id))
+outer tag   = HMAC(Kstate, enc(body, context))
+state       = unpadded base64url(body | outer tag)
+----
+
+**Size.** The state is at most 259 bytes, which is 346 characters. Anything above 512 characters is refused before
+decoding.
+
+**What is in clear.** The state carries no text, content digest, content ID or identity. The nonce, the times, the
+key ID and the parent `event_id` are visible and are not secrets. The random nonce stops a tag from becoming a stable
+content pseudonym.
+
+**Route.** `Handler` puts the configured route path in a private context value, innermost, directly before the
+transport. No guard moves. A missing route fails closed. This binds one endpoint mounted at two paths, whose route
+hooks may place different context in front of the sink.
+
+**Key custody.** The host holds the keys:
+* the same keys on every replica of the endpoint;
+* never derived from credentials, generated per process or held by a module;
+* never shared with another audience.
+
+**Rotation:**
+1. Add the new key to the ring, after `Keys[0]`.
+2. Deploy, then promote it to `Keys[0]`.
+3. Remove the old key five minutes after its last issuance.
+
+Removing a key, or changing `Epoch`, revokes every outstanding challenge.
+
+**Time.** The lifetime is fixed at five minutes: `expires − issued` is exactly 300 s, with overflow-safe arithmetic.
+* `issued` may be at most 30 s in the future.
+* The state is valid only while `now < expires`.
+* No renewal.
+
+=== Display
+
+**Message.** The kit forms the elicitation message as:
+* the effective title;
+* a blank line;
+* `Text` fenced with a run of backticks one longer than its longest run, and at least three.
+
+A client that renders Markdown therefore shows the body literally, and one that does not shows unambiguous fence
+lines. The fence is presentation: it is not proof of faithful rendering, and it does not stop persuasion inside the
+text.
+
+**Character rules.** The title, `Question` and `Text` must be valid UTF-8 and non-blank, and must not contain:
+* a control character other than LF and TAB (the title and `Question` are single lines);
+* U+2028 or U+2029;
+* U+200E, U+200F, U+202A–U+202E or U+2066–U+2069.
+
+**Bounds:**
+
+[cols="1,1"]
+|===
+| Title | 1 KiB
+| `Question` | 256 bytes
+| `Text` | 8 KiB
+| Final message | 16 KiB
+| Serialised control result, with JSON escaping and the SDK's `resultType` and `serverInfo` | 64 KiB
+|===
+
+The 8 KiB for `Text` covers the word-suggestion tool's worst case, about 7.5 KiB. A plan, title or question outside
+these rules or bounds is refused, never truncated: the effective fallback answers and `PackFailed` fires with
+`ErrApprovalPlan`.
+
+**Form.** The form has one property, which is required:
+
+[source,json]
+----
+{"type": "object", "properties": {"approve": {"type": "boolean", "title": "<Question>", "default": false}},
+ "required": ["approve"]}
+----
+
+* The input-request ID is `mcpkit.approval.` followed by the base64url nonce.
+* No field can edit the proposal. Changing it is a new call and a new approval.
+* The required boolean also keeps the form outside the auto-accept rule for forms without properties.
+
+=== State machine
+
+Each request is independent. Nothing is stored between them.
+
+----
+guards → Started{Continuation} → issue T → endpoint Authorize → package Authorize
+→ validate (approval rules) and decode I
+→ protocol 2026-07-28 ∧ form capability ?                          no → Unavailable [Unsupported]
+→ Principal ok ∧ route present ∧ TrustClient nil ?                  no → Unavailable [Untrusted]
+→ requestState == "" ∧ inputResponses == nil:
+     Prepare(I)   error → its catalog text; plan outside Display → Fallback + PackFailed(ErrApprovalPlan)
+     mint state with T as parent; input_required, no content, one form                     [Requested]
+→ otherwise:
+     state empty, over 512, bad base64, length or version; inputResponses nil or empty
+                                                                       → Invalid   [Malformed]
+     no key verifies the outer tag                                     → Invalid   [Unverified]
+     expires − issued ≠ 300 s, issued > now + 30 s, now ≥ expires      → Invalid   [Expired]
+     r := inputResponses["mcpkit.approval." + nonce]; other keys ignored
+     r missing or not an elicitation result                            → Invalid   [Malformed]
+     decline, cancel, or accept with approve false or absent           → Declined  [Declined]
+     accept whose content is not exactly {"approve": true}             → Invalid   [Malformed]
+     Prepare(I)   error → its catalog text; plan outside Display → Fallback + PackFailed(ErrApprovalPlan)
+     binding tag differs                                               → Invalid   [Mismatch]
+     ctx.Err() ≠ nil or now ≥ expires                                  → Invalid   [Expired]
+     HandlerStarted; Commit(ctx) once → pack → envelope with T         [Granted, ApprovalOf = parent]
+panic before Commit → Fallback + Recovered;  after Commit is entered → ADR 0003's unknown-outcome rule
+----
+
+* `Commit` is called on the plan prepared in the verifying round, never on a plan prepared again.
+* One challenge per call; an invalid continuation is never asked again. This is a deliberate, bounded exception to
+  the specification's advice to re-ask for missing input.
+* The go-sdk client caps an exchange at ten input-required invocations; this design uses one.
+* Explicit empty state without responses is indistinguishable from no state, and starts a challenge.
+* A malformed extra entry fails in the SDK's decoder before the tool boundary, as today.
+
+=== Failure texts
+
+**`Prepare` errors** select from the tool's catalog, as handler errors do.
+
+**Approval refusals** answer with one of the three classes:
+
+[cols="1,2"]
+|===
+| `ErrApprovalUnavailable` | Unsupported, Untrusted
+| `ErrApprovalDeclined` | Declined
+| `ErrApprovalInvalid` | Malformed, Unverified, Expired, Mismatch
+|===
+
+Every `Prepare` write must resolve each class to an unkeyed summary other than the fallback, or registration fails:
+* for a packaged write, a host summary in `HostPolicy.Failures` (module text never answers a refusal);
+* for a direct write, a summary in its own catalog.
+
+The kit resolves and freezes the three selections at registration. The literals answer only before `Commit`. They
+may say that this attempt submitted nothing, never that nothing was submitted, since an earlier or concurrent attempt
+may have.
+
+After `Commit` is entered, an error that matches a reserved class answers the fallback, and every failure keeps ADR
+0003's unknown-outcome rule. The `[event_id:` suffix and marker rules apply unchanged. Nothing renders an error, an
+argument, the state or an answer.
+
+=== Interplay with ADR 0003
+
+**Authorization.**
+* Both `Authorize` checks run on every round, in ADR 0003's order. A refusal on the retry runs no `Commit`.
+* `TrustClient` also runs on every round.
+* `Authorize` sees each round. A host that counts quotas there counts two requests per approved write; new records
+  are counted in the sink.
+
+**Event IDs.**
+* Each round is one call: `Started`, issuance and `Completed`.
+* The challenge's token is not shown. It travels in the authenticated state and is reported as
+  `Completion.ApprovalOf` on the redeeming round, only after the outer tag verifies.
+* The final result carries its own token.
+
+**Unknown outcome.** It is amended only for the three approval literals ("Failure texts"). The kit still never
+retries or rolls back a write.
+
+**Observers.**
+* A challenge completes with `HasOutput` true, `IsError` false, `OutputBytes` 0 and `Approval` `ApprovalRequested`.
+  `OutputBytes` keeps its text-content meaning.
+* The `Content[0]` read is guarded.
+* `Approval`, `HandlerStarted` and `ApprovalOf` survive the recovery's replacement of the result.
+* Ordinary observations carry no state, tag, argument, text, principal or content ID. `Recovered` and `PackFailed`
+  keep their documented sensitive-cause exceptions.
+
+**`ProfileM365`.** It behaves identically. The profile neither grants nor refuses approval; each request's
+capabilities do. A Microsoft 365 integration without demonstrated MRTR answers Unavailable.
+
+**Catalog.**
+* `ToolInfo.RequiresApproval` is visible to `Admit`.
+* `Endpoint.Catalog` and `catalogtest` render `requiresApproval` only when it is true, so existing goldens are
+  unchanged.
+
+**Test support.**
+* `packagetest.CheckWrites` stays for `Handle` writes, and refuses a `Prepare` package with a pointer to
+  `CheckApprovedWrites(t, makePackage, cases []ApprovedCase)`.
+* `ApprovedCase` holds a `Case` and the exact `WantReviewBody`.
+* The runner serves both profiles with a test policy, sends 2026-07-28 metadata with distinct JSON-RPC IDs, retries
+  manually, and pins the whole question.
+* It counts success only after acceptance, and probes legacy, decline, tamper and crossed answers on isolated fakes.
+* `Check` stays read-only.
+
+**Transport.**
+* Unchanged: request-cancellation propagation stays off, and there is no kit-wide timeout. On this transport a
+  client disconnect does not abort `Commit`.
+* The host bounds its callbacks and sink I/O with finite deadlines and honours `ctx`.
+* The kit checks `ctx.Err()` and the expiry immediately before `Commit`.
+* Human think time falls between requests and is bounded by the five-minute lifetime.
+
+=== Trust
+
+The kit verifies a **client-attested confirmation of the exact text**. A client answered `accept` with
+`{"approve": true}` to a challenge this deployment issued within five minutes, for the same audience, epoch,
+endpoint, route, profile, verified principal (including the OAuth client), package, tool, raw arguments, prepared
+plan and complete question. Both `Authorize` checks and `TrustClient` passed in that same request.
+
+It is **never proof that a person saw, read or chose the text**. Clients answer programmatically through:
+* Claude Code's `Elicitation` and `ElicitationResult` hooks;
+* Codex's auto-accept of forms without properties and its automatic reviewer;
+* any go-sdk `ElicitationHandler`;
+* any holder of the user's credential.
+
+Brand, profile, descriptor hints, `clientInfo`, the answer's `_meta` and the OAuth client ID establish no person. A
+URL-mode `accept` means consent to navigate, not completion.
+
+Where independent evidence of a person is required, a host uses a separately authenticated review service with a
+content-bound receipt.
+
+=== Host obligations
+
+A host that sets `Approval`:
+
+* **Trusted clients.** Admits through `TrustClient` and `Authorize` only the authenticated clients whose
+  confirmation it accepts. It states that decision.
+* **Conformance probe.** Records a test per client surface and version: the actual build, flags, OAuth client and
+  per-request capabilities; full rendering; tick, decline, cancel and expiry; and the autonomous, hook and reviewer
+  modes. It repeats the test on major client upgrades.
+* **Replay within the TTL.** Identical accepted retries may run, sequentially or concurrently, until the state
+  expires; each is authorised again. A decline does not revoke copied state. The sink must therefore enforce durable,
+  atomic uniqueness and compare collisions across replicas and restarts, and erasure suppression must cover the
+  window. Neither single use nor exactly once is provided.
+* **Keys.** Manages the keys, `Audience`, `Epoch` and the principal encoding as above.
+* **Deadlines.** Bounds callbacks and sink I/O with finite deadlines.
+
+=== Tests
+
+All tests run on both profiles, on direct and packaged writes, over `Handler` with go-sdk v1.9.0, on the current
+toolchain and `GOTOOLCHAIN=go1.26.0`, with race, shuffle and 32-bit runs.
+
+1. **Registration.** Mode exclusivity; `Prepare` without `Approval`, and `Handle` on an `Approval` endpoint, are
+   refused atomically; policy and key validation and deep copies; the three literal selections are required;
+   `RequiresApproval` in `Admit` and the catalog; ADR 0003 writes unchanged.
+2. **Golden two-round wire.**
+   * The exact message, schema and ID; no content; the SDK's annotations; the size bounds.
+   * Zero `Commit` calls in round 1, and one `Commit` of the round-2 plan.
+   * Distinct JSON-RPC IDs and tokens; `ApprovalOf`; `OutputBytes` 0.
+3. **Capabilities on both rounds.**
+   * Legacy revisions answer Unavailable: never JSON-RPC `-32603` and never a reverse request.
+   * The declarations `{}`, form-only, URL-only and none.
+   * A capability dropped on the retry.
+   * A client that declares form support but cannot answer.
+4. **Order and trust.** The issuer, both `Authorize` checks and `TrustClient` run every round. Revocation and a
+   client change on the retry run no `Commit`. A missing or empty principal, and a missing route, are refused.
+   `Continuation` grants nothing.
+5. **Answers.**
+   * Refused: false, decline, cancel, nil or extra content, `"true"`, the wrong type, the wrong nonce key, state
+     only, responses only, an empty map, crossed concurrent maps.
+   * Ignored: unrelated parsed entries and `_meta`.
+6. **Binding, one field changed at a time.**
+   * Context: audience, epoch, two routes of one endpoint, profile, package, tool.
+   * Principal: issuer, subject, organisation, client.
+   * Plan and question: domain, canonical bytes, message, title, `Question`, schema.
+   * Raw arguments, including reordered keys and whitespace.
+7. **Arguments.** Nested duplicates (a later member replacing an earlier object, which a typed decode would merge),
+   escaped-equal names, invalid Unicode, trailing data, depth, number tokens and exponents, and values beyond 2^53.
+8. **State.**
+   * Every field and tag; truncation, oversize and non-canonical base64; an unknown or retired key; constant-time
+     comparison.
+   * Times: lifetime arithmetic and overflow, exact expiry, skew, a slow `Prepare` crossing the expiry, and a done
+     ctx before `Commit`.
+   * Rotation across replicas.
+   * A fuzzer for the codec and the answer.
+9. **Plan.**
+   * The word-suggestion tool's rendering goldens; a hint-only refresh keeps the approval, and a changed approved
+     content gives Mismatch.
+   * A refresh between `Prepare` and `Commit` still saves the round-2 record.
+10. **Replay.** Identical sequential and concurrent retries are each authorised, and the fake sink keeps one record.
+    Also: fresh challenges for the same content; replay after decline, expiry and erasure; a lost final response.
+11. **Failures.** Panics and errors before and after `Commit`; a reserved class returned from `Commit` answers the
+    fallback; the step fields survive recovery; with and without an issuer; no content in ordinary observations.
+12. **Display.** Every bound at N−1, N and N+1; fence runs; control, bidi and line-separator characters in the
+    title, `Question` and body; JSON escaping; large SDK metadata; 413 and 429.
+13. **Composition and helpers.**
+    * `TestHandlerComposition` pins the guard order and the route-context position.
+    * The SDK assumptions are pinned: the legacy bridge error, per-request accessors, identical resent arguments,
+      content refused alongside input requests, and the ten-invocation cap.
+    * `CheckApprovedWrites` and its negative probes; `CheckWrites` and `Check` unchanged.
+
+=== Wire contract
+
+`doc/contract.md` changes in the same pull request as the code:
+* the input-required control result;
+* the approval gate in the write call order;
+* argument rules for approval-required writes;
+* the binding scope and lifetime;
+* the three pre-effect literals and their exception to the unknown-outcome rule;
+* per-round observations;
+* the replay limit and the trust statement.
+
+=== Not in this change
+
+Single-use or exactly-once approval, URL-mode or out-of-band approval, a strict argument normaliser, a kit execution
+timeout, a change to cancellation propagation, revisions after 2026-07-28, and approval for reads or destructive
+writes.
+
+== Consequences
+
+=== Positive
+
+* A module can require approval of its exact content, and no host can serve that write without it.
+* The approval is bound to the caller, the client, the route, the arguments, the plan and the question shown. A
+  tampered, replayed-elsewhere or stale challenge never reaches `Commit`.
+* Clients that cannot answer are refused with host text, never with SDK errors.
+* No server state: any replica can redeem a challenge.
+
+=== Negative
+
+* The guarantee stops at the client. A host that needs evidence of a person must build more.
+* A client without 2026-07-28 form elicitation cannot use approval-required writes. That includes any Microsoft 365
+  Copilot integration that has not demonstrated support in its conformance test.
+* A client that re-serialises arguments between rounds cannot approve until a follow-up ADR.
+* Each approved write costs two authorised requests, and an approval expires after five minutes.
+* New exported fields on `WriteTool`, `WritePolicy`, `ToolInfo`, `Start` and `Completion` break unkeyed composite
+  literals. The release notes list them.
+* Modules move from `Handle` to `Prepare` and `Commit`, and hosts add keys, a principal, client trust and three
+  literals.
+
+== Alternatives
+
+**Rejected designs:**
+
+* *Host-built approval (ADR 0003 unchanged).* Every host would rebuild the gate, the binding and the legacy-client
+  refusal, and a module could not require it.
+* *URL-mode elicitation.* An `accept` means consent to open a page, not that the review happened. Using it as proof
+  needs a host review service with server state and a receipt. It remains the path to stronger evidence.
+* *Server sessions or a redemption store.* Single use would need durable state and a crash and reconciliation
+  contract, and would still not deduplicate independent challenges. The stateless transport and an atomic,
+  deduplicating sink suffice for the first consumer.
+* *A strict argument normaliser in v1.* It is new security-critical parsing, with its own differential risks: decoded
+  versus escaped names, typed merging of duplicates, number spelling. A sound version is specified as the follow-up,
+  adopted only if a target client fails the byte-identical resend.
+* *A render-only `Confirm` beside `Handle`.* Preparing again before the sink could commit a record from another
+  snapshot than the one approved, and a host could silently leave the callback unused.
+* *A fallback to host policy for clients that cannot answer.* It would be configured as "allow" and the approval
+  would mean nothing. A host that accepts another approval serves a separate endpoint without `Approval`, explicitly.
+
+**Where the two converged proposals differed, this ADR takes the stricter choice:**
+
+* a key-ID ring of 32 to 64 byte secrets, rather than a bare list tried in turn;
+* a required `TrustClient`, rather than `Authorize` alone;
+* refusal literals resolved and frozen from the catalog, with reserved classes barred after `Commit`, rather than
+  three endpoint strings;
+* a fixed five-minute lifetime, rather than a configurable one of up to ten minutes;
+* `Text` of at most 8 KiB, rather than 16 KiB;
+* `Epoch` kept, rather than relying on key removal alone;
+* the profile in the binding, although an endpoint has one.
+
+**Settled by the lead:** raw argument bytes; unrelated response entries ignored; no kit timeout or propagation
+change; the ten-value `ApprovalStep`.
