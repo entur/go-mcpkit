@@ -3,7 +3,7 @@
 Follow [entur/ai](https://github.com/entur/ai) ([CONVENTIONS.md](https://github.com/entur/ai/blob/main/CONVENTIONS.md), [guides/reference/go.md](https://github.com/entur/ai/blob/main/guides/reference/go.md)); the rules below take precedence.
 
 - Module `github.com/entur/go-mcpkit`, root `package mcpkit`. v0.x: the API may change before 1.0.
-- Go floor 1.26: build, vet and test with `GOTOOLCHAIN=go1.26.0` as well as the current toolchain.
+- Go floor 1.27.4 (the `go` directive): build, vet and test with `GOTOOLCHAIN=go1.27.4` as well as the current toolchain.
 - A locked default changes only with an ADR in `doc/adr/` (AsciiDoc). The wire contract is `doc/contract.md`; change it in the same pull request as the code.
 - Security paths (see `CODEOWNERS`) are never auto-merged.
 - No mutable package-level state, no `init`. The exceptions are sentinel errors (`var ErrX = errors.New(...)`), the one test hook in `internal/kittest` (an `atomic.Pointer`, set only through `mcpkittest`, which only `_test.go` files import) and the process-wide `sync.Once` that reports an unsupported write deadline once in `httpguard`.

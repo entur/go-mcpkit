@@ -5,7 +5,7 @@ Shared Go building blocks for Entur's [Model Context Protocol](https://modelcont
 **Status:** `v0.1.0`. The API may still change before 1.0.
 
 ```sh
-go get github.com/entur/go-mcpkit # Go 1.26 or later
+go get github.com/entur/go-mcpkit # Go 1.27.4 or later
 ```
 
 ## The locked contract
