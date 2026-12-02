@@ -1,6 +1,6 @@
 module github.com/entur/go-mcpkit/tools
 
-go 1.26.0
+go 1.27.4
 
 tool (
 	github.com/entur/go-mcpkit/tools/cmd/modhash
