@@ -1,11 +1,13 @@
-# Two CodeQL paths (see doc/maintainers.md):
-# - Pull requests: a local, narrowly privileged native job. The shared
-#   workflow's scanner job reads .entur/security/codescan.yml from the
-#   checked-out tree and can dismiss alerts, so it must not run on
-#   contributed code.
-# - Push to main and weekly: Entur's shared code-scan workflow, SHA-pinned,
-#   granted exactly the permission union it declares at that commit, and no
-#   secrets (all of its secrets are optional).
+# CodeQL runs once per release, not on every pull request or push:
+# - The release-please pull request (head branch release-please--branches--main):
+#   a local, narrowly privileged native job (CodeQL for go and actions). It is
+#   the last check before a release is tagged. The shared workflow's scanner job
+#   reads .entur/security/codescan.yml from the checked-out tree and can dismiss
+#   alerts, so it does not run on pull requests.
+# - The release commit on main (the merged release-please pull request), or a
+#   manual run from main: Entur's shared code-scan workflow, SHA-pinned, granted
+#   exactly the permission union it declares at that commit, and no secrets (all
+#   of its secrets are optional).
 name: CodeQL
 
 on:
@@ -13,15 +15,14 @@ on:
     branches: [main]
   push:
     branches: [main]
-  schedule:
-    - cron: "0 3 * * 1" # weekly
+  workflow_dispatch:
 
 permissions: {}
 
 jobs:
   analyze:
     name: CodeQL (${{ matrix.language }})
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.head_ref == 'release-please--branches--main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -64,7 +65,9 @@ jobs:
           category: /language:${{ matrix.language }}
 
   code-scan:
-    if: github.event_name != 'pull_request'
+    if: >-
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(main): release'))
+      || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     # Exactly the union of the job permissions code-scan.yml declares at
     # 0962fb4f3f9004eeaea88582db8639e140ec6fda: semgrep/codeql analysis
     # (actions, contents: read, packages, security-events), the scanner jobs
