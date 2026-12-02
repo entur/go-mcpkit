@@ -426,7 +426,7 @@ func TestReadToolBoundary(t *testing.T) {
 	// A panic while packing is recovered the same way: one completion with
 	// the fallback failure, one recovery, nothing escapes.
 	started, completed, recovered = nil, nil, nil
-	h := full.endpoints[0].handler(&callee{name: "echo", schema: mustResolve(t), policy: policy, failures: failures, invoke: func(context.Context, *mcp.CallToolRequest, json.RawMessage, any, error) (any, bool, error) {
+	h := full.endpoints[0].handler(&callee{name: "echo", schema: mustResolve(t), policy: policy, failures: failures, invoke: func(context.Context, *mcp.CallToolRequest, json.RawMessage, any, error, *bool) (any, bool, error) {
 		return panicMarshaler{}, false, nil
 	}})
 	res, err := h(context.Background(), &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Arguments: json.RawMessage(`{}`)}})
@@ -450,10 +450,10 @@ func TestReadToolBoundary(t *testing.T) {
 // recovered. A panicking observer or result-validation hook still escapes,
 // after the call's one completion, so a test assertion cannot be swallowed.
 func TestCallbacksOutsideRecovery(t *testing.T) {
-	big := func(context.Context, *mcp.CallToolRequest, json.RawMessage, any, error) (any, bool, error) {
+	big := func(context.Context, *mcp.CallToolRequest, json.RawMessage, any, error, *bool) (any, bool, error) {
 		return slices.Repeat([]string{strings.Repeat("x", 60)}, 20), false, nil
 	}
-	ok := func(context.Context, *mcp.CallToolRequest, json.RawMessage, any, error) (any, bool, error) {
+	ok := func(context.Context, *mcp.CallToolRequest, json.RawMessage, any, error, *bool) (any, bool, error) {
 		return map[string]string{"a": "b"}, false, nil
 	}
 	for _, tc := range []struct {

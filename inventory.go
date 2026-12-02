@@ -19,13 +19,17 @@ type CatalogEntry struct {
 	Suggested, Effective ToolWording
 	// Based is the pin of Suggested; empty for a direct tool.
 	Based string
+	// RequiresApproval is true for a write declared with Prepare.
+	RequiresApproval bool
 }
 
 // record is a committed tool: its descriptor, shared with the SDK server
-// and never changed after commit, and its wording review.
+// and never changed after commit, its wording review and whether its calls
+// need approval.
 type record struct {
-	desc   *mcp.Tool
-	review review
+	desc     *mcp.Tool
+	review   review
+	approval bool
 }
 
 // publish appends a committed batch to ep's catalog at once.
@@ -49,7 +53,8 @@ func (ep *Endpoint) Catalog() []CatalogEntry {
 	out := make([]CatalogEntry, 0, len(records))
 	for _, r := range records {
 		out = append(out, CatalogEntry{Tool: deepCopy(r.desc), Package: r.review.info,
-			Suggested: r.review.suggested.clone(), Effective: r.review.effective.clone(), Based: r.review.based})
+			Suggested: r.review.suggested.clone(), Effective: r.review.effective.clone(), Based: r.review.based,
+			RequiresApproval: r.approval})
 	}
 	return out
 }

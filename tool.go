@@ -45,7 +45,9 @@ func AddReadTool[I, O any](ep *Endpoint, t ReadTool[I, O]) error {
 // deletes existing state. Its input schema is inferred from I and its output
 // schema from O; Tool carries neither. A write registers only on an endpoint
 // with a WritePolicy, and a package that declares one only with
-// HostPolicy.AllowWrites.
+// HostPolicy.AllowWrites. Exactly one of Handle and Prepare is set: Handle is
+// ADR 0003's host-managed mode, Prepare requires approval of the exact
+// content in the client (ADR 0005).
 type WriteTool[I, O any] struct {
 	// Tool supplies the name, a non-blank title, the description and
 	// optional annotations. The kit copies it and derives the effect hints:
@@ -66,21 +68,34 @@ type WriteTool[I, O any] struct {
 	// every authorization check passed. Its error selects a Failures text
 	// and is never rendered. The kit never retries or rolls back a call.
 	Handle func(context.Context, *mcp.CallToolRequest, I) (O, error)
+	// Prepare declares that every call needs approval of its exact content:
+	// the write registers only on an endpoint whose WritePolicy has Approval.
+	// It runs once per admitted round, for input that passed the approval
+	// argument rules and decoded into I. It must be deterministic for the
+	// approved proposal, detached, free of effects (no sink, quota
+	// reservation or durable audit write), and honour ctx. Its error selects
+	// a Failures text; the plan's Commit is the only effect.
+	Prepare func(context.Context, I) (WritePlan[O], error)
 }
 
-// AddWriteTool registers t on ep, which must have a WritePolicy.
+// AddWriteTool registers t on ep, which must have a WritePolicy, and an
+// Approval exactly when t declares Prepare.
 func AddWriteTool[I, O any](ep *Endpoint, t WriteTool[I, O]) error {
 	p, err := prepareWrite(ep, t, nil)
 	if err != nil {
 		return err
 	}
-	return ep.commit("", p.hook())
+	if err := p.hook().finish(); err != nil {
+		return err
+	}
+	return ep.commit("", p)
 }
 
 // effect is a tool's declared effect, fixed by its declaration type.
 type effect struct {
 	write      bool
 	idempotent bool // writes only
+	approval   bool // a Prepare write
 }
 
 // prepareRead prepares t for ep; pk is nil for a direct tool.
@@ -90,24 +105,52 @@ func prepareRead[I, O any](ep *Endpoint, t ReadTool[I, O], pk *packaged) (*prepa
 
 // prepareWrite prepares t for ep; pk is nil for a direct tool.
 func prepareWrite[I, O any](ep *Endpoint, t WriteTool[I, O], pk *packaged) (*prepared, error) {
-	return prepareTyped(ep, t.Tool, effect{write: true, idempotent: t.Idempotent}, t.Output, t.Failures, t.Handle, pk)
+	eff := effect{write: true, idempotent: t.Idempotent, approval: t.Prepare != nil}
+	switch {
+	case t.Handle != nil && t.Prepare != nil:
+		return nil, toolError(t.Tool, errors.New("set exactly one of Handle and Prepare"))
+	case t.Prepare == nil:
+		return prepareTyped(ep, t.Tool, eff, t.Output, t.Failures, t.Handle, pk)
+	}
+	in, out, err := typedSchemas[I, O](ep, t.Tool, pk)
+	if err != nil {
+		return nil, err
+	}
+	p, err := ep.prepare(t.Tool, eff, in, out, t.Output, t.Failures, pk, nil)
+	if err != nil {
+		return nil, err
+	}
+	g := p.callee.gate
+	g.decode = func(raw json.RawMessage) (any, error) {
+		var in I
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, output.ErrInvalidArgument
+		}
+		return in, nil
+	}
+	g.prepare = func(ctx context.Context, v any) (plan, error) {
+		wp, err := t.Prepare(ctx, v.(I))
+		if err != nil {
+			return plan{}, err
+		}
+		pl := plan{domain: wp.Domain, canonical: slices.Clone(wp.Canonical), text: wp.Text}
+		if commit := wp.Commit; commit != nil {
+			pl.commit = func(ctx context.Context) (any, error) { return commit(ctx) }
+		}
+		return pl, nil
+	}
+	return p, nil
 }
 
-// prepareTyped prepares a typed tool of either effect. Its handler runs only
-// for input that validated and decoded into I.
-func prepareTyped[I, O any](ep *Endpoint, tool *mcp.Tool, eff effect, policy output.Policy, failures Failures,
-	handle func(context.Context, *mcp.CallToolRequest, I) (O, error), pk *packaged) (*prepared, error) {
-	if handle == nil {
-		return nil, toolError(tool, errors.New("no handler"))
-	}
+// typedSchemas infers a typed tool's input schema and, except on
+// ProfileM365, its output schema.
+func typedSchemas[I, O any](ep *Endpoint, tool *mcp.Tool, pk *packaged) (in, out *jsonschema.Schema, err error) {
 	if tool != nil && tool.InputSchema != nil {
-		return nil, toolError(tool, errors.New("the input schema is inferred; leave InputSchema nil"))
+		return nil, nil, toolError(tool, errors.New("the input schema is inferred; leave InputSchema nil"))
 	}
-	in, err := jsonschema.For[I](nil)
-	if err != nil {
-		return nil, toolError(tool, fmt.Errorf("input schema: %w", err))
+	if in, err = jsonschema.For[I](nil); err != nil {
+		return nil, nil, toolError(tool, fmt.Errorf("input schema: %w", err))
 	}
-	var out *jsonschema.Schema
 	if ep.profile != ProfileM365 {
 		out, err = output.SchemaFor[O](ep.schemaText)
 	}
@@ -118,10 +161,24 @@ func prepareTyped[I, O any](ep *Endpoint, tool *mcp.Tool, eff effect, policy out
 		}
 	}
 	if err != nil {
-		return nil, toolError(tool, fmt.Errorf("output schema: %w", err))
+		return nil, nil, toolError(tool, fmt.Errorf("output schema: %w", err))
+	}
+	return in, out, nil
+}
+
+// prepareTyped prepares a typed tool of either effect. Its handler runs only
+// for input that validated and decoded into I.
+func prepareTyped[I, O any](ep *Endpoint, tool *mcp.Tool, eff effect, policy output.Policy, failures Failures,
+	handle func(context.Context, *mcp.CallToolRequest, I) (O, error), pk *packaged) (*prepared, error) {
+	if handle == nil {
+		return nil, toolError(tool, errors.New("no handler"))
+	}
+	in, out, err := typedSchemas[I, O](ep, tool, pk)
+	if err != nil {
+		return nil, err
 	}
 	return ep.prepare(tool, eff, in, out, policy, failures, pk,
-		func(ctx context.Context, req *mcp.CallToolRequest, raw json.RawMessage, _ any, invalid error) (any, bool, error) {
+		func(ctx context.Context, req *mcp.CallToolRequest, raw json.RawMessage, _ any, invalid error, started *bool) (any, bool, error) {
 			if invalid != nil {
 				return nil, false, invalid
 			}
@@ -129,6 +186,7 @@ func prepareTyped[I, O any](ep *Endpoint, tool *mcp.Tool, eff effect, policy out
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, false, output.ErrInvalidArgument
 			}
+			*started = true
 			out, err := handle(ctx, req, in)
 			return out, false, err
 		})
@@ -191,8 +249,9 @@ func prepareProjected(ep *Endpoint, t ProjectedTool, pk *packaged) (*prepared, e
 		}
 	}
 	return ep.prepare(t.Tool, effect{}, in, out, t.Output, t.Failures, pk,
-		func(ctx context.Context, req *mcp.CallToolRequest, _ json.RawMessage, args any, invalid error) (any, bool, error) {
+		func(ctx context.Context, req *mcp.CallToolRequest, _ json.RawMessage, args any, invalid error, started *bool) (any, bool, error) {
 			m, _ := args.(map[string]any)
+			*started = true
 			return t.Handle(ctx, req, m, invalid)
 		})
 }
@@ -207,8 +266,8 @@ func payloadEventID(s *jsonschema.Schema) error {
 }
 
 // invoker is a front end's part of a call: args is the validated instance
-// (nil when invalid is set).
-type invoker func(ctx context.Context, req *mcp.CallToolRequest, raw json.RawMessage, args any, invalid error) (any, bool, error)
+// (nil when invalid is set). It sets *started when it enters module code.
+type invoker func(ctx context.Context, req *mcp.CallToolRequest, raw json.RawMessage, args any, invalid error, started *bool) (any, bool, error)
 
 // prepared is a tool ready to commit: its frozen descriptor, declared
 // effect, final handler and, for a packaged tool, its wording review.
@@ -228,6 +287,19 @@ func (p *prepared) hook() *prepared {
 	return p
 }
 
+// finish checks what a final descriptor must satisfy before commit: the
+// title of an approval-required write is shown in every approval, so it must
+// be one displayable line of at most 1 KiB. It is escaped once, here.
+func (p *prepared) finish() error {
+	if g := p.callee.gate; g != nil {
+		if len(p.desc.Title) > maxApprovalTitle || !displayable(p.desc.Title, true) {
+			return toolError(p.desc, errors.New("an approval-required write needs a title of one displayable line of at most 1 KiB"))
+		}
+		g.title = escapeTitle(p.desc.Title)
+	}
+	return nil
+}
+
 // callee is everything one tool's calls need, fixed at registration.
 type callee struct {
 	name     string
@@ -237,9 +309,11 @@ type callee struct {
 	invoke   invoker
 	check    func([]byte) // the test hook's validator, set by hook; nil outside tests
 	// Writes only: the endpoint's write authorizer, which runs for every
-	// call before the package's Authorize.
+	// call before the package's Authorize, and the approval gate of a
+	// Prepare write.
 	write     bool
 	writeAuth func(context.Context, string) error
+	gate      *gate
 	// Packaged tools only.
 	info      PackageInfo
 	authorize func(context.Context, string) error
@@ -253,8 +327,13 @@ type callee struct {
 // no registration path serves one on a PublicReadOnly or LocalProcess
 // endpoint.
 func (ep *Endpoint) prepare(t *mcp.Tool, eff effect, in, out *jsonschema.Schema, policy output.Policy, failures Failures, pk *packaged, invoke invoker) (*prepared, error) {
-	if eff.write && ep.writes == nil {
+	switch {
+	case eff.write && ep.writes == nil:
 		return nil, toolError(t, errors.New("a write needs an endpoint with a WritePolicy, which only a Protected endpoint accepts"))
+	case eff.approval && ep.approval == nil:
+		return nil, toolError(t, errors.New("a Prepare write needs an endpoint whose WritePolicy has Approval"))
+	case eff.write && !eff.approval && ep.approval != nil:
+		return nil, toolError(t, errors.New("an endpoint with Approval serves only Prepare writes"))
 	}
 	d, err := descriptor(t, eff)
 	if err != nil {
@@ -291,6 +370,18 @@ func (ep *Endpoint) prepare(t *mcp.Tool, eff effect, in, out *jsonschema.Schema,
 	if pk != nil {
 		pk.apply(c)
 	}
+	if eff.approval {
+		texts, err := approvalTexts(f, pk)
+		if err != nil {
+			return nil, toolError(t, err)
+		}
+		scope := "\x00direct"
+		if pk != nil {
+			scope = pk.info.Name
+		}
+		c.gate = &gate{policy: ep.approval, endpoint: ep.name, profile: ep.profile.name(), scope: scope, tool: d.Name,
+			implBytes: ep.implBytes, texts: texts}
+	}
 	return &prepared{desc: d, effect: eff, policy: policy, handler: ep.handler(c), callee: c}, nil
 }
 
@@ -324,7 +415,7 @@ func (ep *Endpoint) commit(pkg string, tools ...*prepared) error {
 		// The raw API, never the SDK's typed mcp.AddTool: its validation errors
 		// would reach the client as text outside the failure catalog.
 		ep.server.AddTool(t.desc, t.handler)
-		records = append(records, &record{desc: t.desc, review: t.review})
+		records = append(records, &record{desc: t.desc, review: t.review, approval: t.effect.approval})
 	}
 	ep.publish(records)
 	if b.observer.Registered != nil {
@@ -344,6 +435,7 @@ func (ep *Endpoint) handler(c *callee) mcp.ToolHandler {
 		begin := Start{Tool: c.name, Endpoint: ep.name, Package: c.info, ReadOnly: !c.write, HasInput: req != nil && req.Params != nil}
 		if begin.HasInput {
 			begin.InputBytes = len(req.Params.Arguments)
+			begin.Continuation = req.Params.RequestState != "" || req.Params.InputResponses != nil
 			if len(req.Params.Arguments) > 0 {
 				raw = req.Params.Arguments
 			}
@@ -351,19 +443,26 @@ func (ep *Endpoint) handler(c *callee) mcp.ToolHandler {
 		if obs.Started != nil {
 			obs.Started(ctx, begin)
 		}
-		var token string
+		var o outcome
 		if obs.Completed != nil {
 			defer func() {
-				done := Completion{Tool: c.name, Endpoint: ep.name, Package: c.info, ReadOnly: !c.write, EventID: token, Duration: time.Since(start), HasOutput: result != nil}
+				done := Completion{Tool: c.name, Endpoint: ep.name, Package: c.info, ReadOnly: !c.write, EventID: o.token,
+					Duration: time.Since(start), HasOutput: result != nil, Approval: o.step, HandlerStarted: o.started,
+					ApprovalOf: o.approvalOf}
 				if result != nil {
 					done.IsError = result.IsError
-					done.OutputBytes = len(result.Content[0].(*mcp.TextContent).Text)
+					// A challenge has no content: it is a control result.
+					if len(result.Content) > 0 {
+						if text, ok := result.Content[0].(*mcp.TextContent); ok {
+							done.OutputBytes = len(text.Text)
+						}
+					}
 				}
 				obs.Completed(ctx, done)
 			}()
 		}
-		o := c.respond(ctx, req, raw, begin, issue)
-		result, token = o.res, o.token
+		o = c.respond(ctx, req, raw, begin, issue)
+		result = o.res
 		if o.pack != nil && obs.PackFailed != nil {
 			obs.PackFailed(ctx, *o.pack)
 		}
@@ -377,27 +476,34 @@ func (ep *Endpoint) handler(c *callee) mcp.ToolHandler {
 	}
 }
 
-// outcome is one call's result, its accepted token and what the observers
-// hear of it.
+// outcome is one call's result, its accepted token, what the observers
+// hear of it and how far it got through approval.
 type outcome struct {
-	res   *mcp.CallToolResult
-	token string
-	pack  *PackFailure
-	rec   *Recovery
+	res        *mcp.CallToolResult
+	token      string
+	pack       *PackFailure
+	rec        *Recovery
+	step       ApprovalStep
+	started    bool   // module code that may have effects was entered
+	approvalOf string // the redeemed challenge's token, once authenticated
 }
 
 // respond issues the call's token, authorizes, validates, invokes and packs
 // one call. A write is authorized twice, by the endpoint's write policy and
-// then by the package's Authorize when set, before its input is validated. A panic in any of those becomes the effective fallback failure:
-// the SDK runs tool handlers on its own goroutine, where no HTTP recovery
-// reaches, so an unrecovered panic would end the process. Observers and the
-// test hook run outside, in the handler, so their panics are not recovered.
-// An accepted token is returned and suffixed to every literal failure after
-// it, a recovered panic included.
+// then by the package's Authorize when set, before its input is validated;
+// an approval-required write then passes the approval gate. A panic in any
+// of those becomes the effective fallback failure: the SDK runs tool
+// handlers on its own goroutine, where no HTTP recovery reaches, so an
+// unrecovered panic would end the process. The recovery keeps the approval
+// step and whether module code was entered. Observers and the test hook run
+// outside, in the handler, so their panics are not recovered. An accepted
+// token is returned and suffixed to every literal failure after it, a
+// recovered panic included.
 func (c *callee) respond(ctx context.Context, req *mcp.CallToolRequest, raw json.RawMessage, begin Start, issue func(context.Context, Start) (string, error)) (o outcome) {
 	defer func() {
 		if v := recover(); v != nil {
-			o = outcome{res: failure(c.failures.Fallback, o.token), token: o.token, rec: &Recovery{Tool: c.name, Value: v, Stack: debug.Stack()}}
+			o.res, o.pack = failure(c.failures.Fallback, o.token), nil
+			o.rec = &Recovery{Tool: c.name, Value: v, Stack: debug.Stack()}
 		}
 	}()
 	if issue != nil {
@@ -425,15 +531,27 @@ func (c *callee) respond(ctx context.Context, req *mcp.CallToolRequest, raw json
 			return outcome{res: failure(c.refusal(err), token), token: token}
 		}
 	}
+	if c.gate != nil {
+		c.gate.run(ctx, c, req, raw, &o)
+		return o
+	}
 	var args any
 	var invalid error
 	if json.Unmarshal(raw, &args) != nil || c.schema.Validate(args) != nil {
 		args, invalid = nil, output.ErrInvalidArgument
 	}
-	data, isError, err := c.invoke(ctx, req, raw, args, invalid)
+	data, isError, err := c.invoke(ctx, req, raw, args, invalid, &o.started)
 	if err != nil {
-		return outcome{res: failure(c.text(err), token), token: token}
+		o.res = failure(c.effectText(err), token)
+		return o
 	}
+	o.res, o.pack = c.packed(data, isError, token)
+	return o
+}
+
+// packed packs a payload into the call's result. A failure answers the
+// fallback, or the catalog's "too large" text, and is reported.
+func (c *callee) packed(data any, isError bool, token string) (*mcp.CallToolResult, *PackFailure) {
 	mode := pack.Promote
 	switch {
 	case c.info.Name != "":
@@ -447,13 +565,25 @@ func (c *callee) respond(ctx context.Context, req *mcp.CallToolRequest, raw json
 		if errors.Is(err, output.ErrResultTooLarge) {
 			text = c.text(err)
 		}
-		return outcome{res: failure(text, token), token: token, pack: &PackFailure{Tool: c.name, Err: err}}
+		return failure(text, token), &PackFailure{Tool: c.name, Err: err}
 	}
-	return outcome{res: &mcp.CallToolResult{
+	return &mcp.CallToolResult{
 		Content:           []mcp.Content{&mcp.TextContent{Text: string(wire)}},
 		StructuredContent: json.RawMessage(wire),
 		IsError:           isError,
-	}, token: token}
+	}, nil
+}
+
+// effectText selects the literal for an error of module code. For a write,
+// the approval classes are reserved to the approval gate, whose literals say
+// that this attempt submitted nothing: module code that returns one answers
+// the fallback, which holds for an unknown outcome.
+func (c *callee) effectText(err error) string {
+	classes := approvalClasses()
+	if c.write && slices.ContainsFunc(classes[:], func(class error) bool { return errors.Is(err, class) }) {
+		return c.failures.Fallback
+	}
+	return c.text(err)
 }
 
 // text selects the literal for err: a packaged tool's host summaries first,

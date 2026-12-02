@@ -11,6 +11,7 @@ package catalogtest
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,31 +43,44 @@ var errProbe = errors.New("catalogtest: probe")
 // Suggestions returns the suggested wording and pin of every tool of p,
 // sorted by name. It prepares p through the real registration path on a
 // throwaway protected endpoint that allows writes for this probe only, and
-// stops before anything registers. It runs no handler or authorizer;
-// building p still ran the module's factory code. A package that does not
-// prepare, or whose suggested title or description is not valid UTF-8, is
-// an error.
+// stops before anything registers. A package with an approval-required write
+// (WriteTool.Prepare) is probed on an endpoint whose approval policy and
+// host summaries are the probe's own, never served. It runs no handler,
+// authorizer, issuer, Prepare, Commit or approval callback; building p still
+// ran the module's factory code. A package that does not prepare, or whose
+// suggested title or description is not valid UTF-8, is an error.
 func Suggestions(p mcpkit.Package) ([]Suggestion, error) {
 	rule, err := mcpkit.UntrustedDataRule(mcpkit.English, "a catalog probe result", "", "")
 	if err != nil {
 		return nil, err
 	}
+	writes := &mcpkit.WritePolicy{Authorize: func(context.Context, string) error { return errProbe }}
+	host := mcpkit.HostPolicy{AllowWrites: true}
+	if slices.ContainsFunc(p.Tools, mcpkit.Tool.RequiresApproval) {
+		writes.Approval = &mcpkit.Approval{Audience: "catalogtest probe", Epoch: "probe", Question: "catalog probe",
+			Keys:        []mcpkit.ApprovalKey{{ID: "probe", Secret: []byte(rand.Text() + rand.Text())}},
+			Principal:   func(context.Context) (string, error) { return "", errProbe },
+			TrustClient: func(context.Context) error { return errProbe }}
+		host.Failures = []mcpkit.Summary{{Class: mcpkit.ErrApprovalUnavailable, Text: "probe"},
+			{Class: mcpkit.ErrApprovalDeclined, Text: "probe"}, {Class: mcpkit.ErrApprovalInvalid, Text: "probe"}}
+	}
 	ep, err := mcpkit.New(mcpkit.Options{}).Endpoint("probe", mcpkit.EndpointOptions{
 		Implementation: mcp.Implementation{Name: "catalogtest", Version: "0"},
 		Access:         mcpkit.Protected(func(next http.Handler) http.Handler { return next }, "catalog probe: never served"),
 		Instructions:   rule,
-		Writes:         &mcpkit.WritePolicy{Authorize: func(context.Context, string) error { return errProbe }},
+		Writes:         writes,
 	})
 	if err != nil {
 		return nil, err
 	}
 	var out []Suggestion
-	err = ep.AddPackage(p, mcpkit.HostPolicy{AllowWrites: true, Admit: func(info mcpkit.PackageInfo, infos []mcpkit.ToolInfo) error {
+	host.Admit = func(info mcpkit.PackageInfo, infos []mcpkit.ToolInfo) error {
 		for _, i := range infos {
 			out = append(out, Suggestion{Package: info, Name: i.Name, Wording: i.Suggested, Based: i.Based})
 		}
 		return errProbe
-	}})
+	}
+	err = ep.AddPackage(p, host)
 	switch {
 	case err == nil:
 		return nil, errors.New("catalogtest: the probe registered the package")
@@ -86,7 +100,8 @@ func Suggestions(p mcpkit.Package) ([]Suggestion, error) {
 // profile: the format, the profile and every tool sorted by name, each with
 // its complete descriptor as the SDK encodes it and a separate review
 // section (the package, the suggested and effective wording and the pin of
-// a packaged tool; "direct" for the host's own). Object keys are sorted,
+// a packaged tool; "direct" for the host's own; requiresApproval only when
+// the tool's calls need approval). Object keys are sorted,
 // arrays keep their order and numbers are exact; two-space indentation, LF
 // and a final newline. profile only labels the document: pass the catalog
 // of an endpoint with that profile. An unknown profile, a nil descriptor, a
@@ -131,16 +146,20 @@ func Render(entries []mcpkit.CatalogEntry, profile mcpkit.Profile) ([]byte, erro
 
 // reviewOf is an entry's review section.
 func reviewOf(e mcpkit.CatalogEntry) map[string]any {
-	if e.Package.Name == "" {
-		return map[string]any{"origin": "direct"}
+	review := map[string]any{"origin": "direct"}
+	if e.Package.Name != "" {
+		review = map[string]any{
+			"origin":    "package",
+			"package":   map[string]any{"name": e.Package.Name, "team": e.Package.Owner.Team, "contact": e.Package.Owner.Contact},
+			"suggested": wording(e.Suggested),
+			"effective": wording(e.Effective),
+			"based":     e.Based,
+		}
 	}
-	return map[string]any{
-		"origin":    "package",
-		"package":   map[string]any{"name": e.Package.Name, "team": e.Package.Owner.Team, "contact": e.Package.Owner.Contact},
-		"suggested": wording(e.Suggested),
-		"effective": wording(e.Effective),
-		"based":     e.Based,
+	if e.RequiresApproval {
+		review["requiresApproval"] = true
 	}
+	return review
 }
 
 func wording(w mcpkit.ToolWording) map[string]any {

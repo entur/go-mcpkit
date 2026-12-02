@@ -90,6 +90,10 @@ func TestHandlerComposition(t *testing.T) {
 		return func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				trace = append(trace, s)
+				// The route context is innermost: no hook or guard sees it.
+				if _, ok := routeFrom(r.Context()); ok {
+					trace = append(trace, "route visible to "+s)
+				}
 				if r.URL.Path == "/boom" {
 					panic("boom")
 				}

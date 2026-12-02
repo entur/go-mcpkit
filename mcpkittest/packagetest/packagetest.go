@@ -4,7 +4,9 @@
 // through mcpkit's Handler over an in-memory transport, with no socket.
 // Check serves a read-only package on public endpoints and refuses one that
 // declares a write; CheckWrites serves a package with writes on protected
-// endpoints that a host opted into writes.
+// endpoints that a host opted into writes; CheckApprovedWrites serves a
+// package with approval-required writes (WriteTool.Prepare) on protected
+// endpoints with a test approval policy, and drives the two rounds.
 // Schema validation uses float64 numbers like JavaScript clients and does not
 // distinguish integers beyond 2^53; the text and structured envelopes are
 // compared separately, from the raw responses, without that rounding.
@@ -78,7 +80,9 @@ func Check(t *testing.T, p mcpkit.Package, cases []Case) {
 // allow-all WritePolicy and HostPolicy.AllowWrites: it proves the package,
 // not the host's authorization, which needs its own tests. makePackage
 // builds a fresh package for each endpoint, so fake sinks are never shared
-// between the two profiles; production persistence never belongs in it.
+// between the two profiles; production persistence never belongs in it. A
+// package with an approval-required write is refused: test it with
+// CheckApprovedWrites.
 func CheckWrites(t *testing.T, makePackage func(testing.TB) mcpkit.Package, cases []Case) {
 	t.Helper()
 	for _, err := range run(t, makePackage, cases, true) {
@@ -109,6 +113,15 @@ func declaredWrites(p mcpkit.Package, rule mcpkit.Instructions) []string {
 		return errProbe
 	}})
 	return writes
+}
+
+// needsApproval refuses a package with an approval-required write, which
+// only CheckApprovedWrites serves.
+func needsApproval(p mcpkit.Package) error {
+	if slices.ContainsFunc(p.Tools, mcpkit.Tool.RequiresApproval) {
+		return fmt.Errorf("package %q declares an approval-required write (WriteTool.Prepare); test it with CheckApprovedWrites", p.Name)
+	}
+	return nil
 }
 
 // passThrough is the write runner's test authenticator: it admits every
@@ -149,6 +162,9 @@ func run(t testing.TB, makePackage func(testing.TB) mcpkit.Package, cases []Case
 	}
 	if !writes {
 		p := makePackage(t)
+		if err := needsApproval(p); err != nil {
+			return []error{err}
+		}
 		if w := declaredWrites(p, rule); w != nil {
 			return []error{fmt.Errorf("package %q declares the writes %q; test it with CheckWrites", p.Name, w)}
 		}
@@ -158,7 +174,10 @@ func run(t testing.TB, makePackage func(testing.TB) mcpkit.Package, cases []Case
 		opts.Profile = pr.profile
 		ep, err := b.Endpoint(pr.name, opts)
 		if err == nil {
-			err = ep.AddPackage(makePackage(t), host)
+			p := makePackage(t)
+			if err = needsApproval(p); err == nil {
+				err = ep.AddPackage(p, host)
+			}
 		}
 		if err != nil {
 			return []error{err}
@@ -185,10 +204,8 @@ func run(t testing.TB, makePackage func(testing.TB) mcpkit.Package, cases []Case
 	var errs []error
 	checks := map[string]func([]byte) error{}
 	for _, tool := range tools {
-		if schemas[tool] == nil {
-			errs = append(errs, fmt.Errorf("%s: the default endpoint lists no output schema", tool))
-		} else if checks[tool], err = mcpkittest.ResultCheck(schemas[tool]); err != nil {
-			errs = append(errs, fmt.Errorf("%s: published output schema: %w", tool, err))
+		if checks[tool], err = resultCheck(schemas[tool]); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", tool, err))
 		}
 	}
 	if errs != nil {
@@ -216,6 +233,18 @@ func run(t testing.TB, makePackage func(testing.TB) mcpkit.Package, cases []Case
 		}
 	}
 	return errs
+}
+
+// resultCheck validates results against a tool's published output schema.
+func resultCheck(schema json.RawMessage) (func([]byte) error, error) {
+	if schema == nil {
+		return nil, errors.New("the default endpoint lists no output schema")
+	}
+	check, err := mcpkittest.ResultCheck(schema)
+	if err != nil {
+		return nil, fmt.Errorf("published output schema: %w", err)
+	}
+	return check, nil
 }
 
 // published returns the raw output schema of every tool path lists, over
@@ -262,13 +291,21 @@ type textItem struct {
 
 // rpc posts one JSON-RPC request to path and returns its result's raw bytes.
 func rpc(ctx context.Context, client *http.Client, path, method string, params any) (json.RawMessage, error) {
-	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+	return rpcWith(ctx, client, path, 1, method, params, nil)
+}
+
+// rpcWith is rpc with a request ID and extra headers.
+func rpcWith(ctx context.Context, client *http.Client, path string, id int, method string, params any, header http.Header) (json.RawMessage, error) {
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 	if err != nil {
 		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://packagetest"+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
+	}
+	for k, v := range header {
+		req.Header[k] = v
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
