@@ -20,6 +20,14 @@ set -euo pipefail
 ALLOWED_RELEASE_AUTHORS=("github-actions[bot]")
 RELEASE_BRANCH_PREFIX="release-please--branches--main"
 
+# GitHub links a merge commit to its pull request asynchronously: right after a
+# release pull request is merged, the commit can briefly have no pull request.
+# The release workflow audits within that window, so a commit with no merged
+# pull request is looked up again before it fails. A commit whose merged pull
+# requests are all of the wrong kind fails at once.
+PULLS_ATTEMPTS="${TAG_AUDIT_PULLS_ATTEMPTS:-6}"
+PULLS_DELAY_SECONDS="${TAG_AUDIT_PULLS_DELAY_SECONDS:-20}"
+
 : "${REPO:?REPO must be set to owner/name}"
 
 fail=0
@@ -41,11 +49,17 @@ allowed_author() {
 # from_release_pr reports whether commit $1 came from a merged release-please
 # pull request opened by an allowed author.
 from_release_pr() {
-	local pulls head author
-	if ! pulls="$(gh api "repos/${REPO}/commits/$1/pulls" \
-		--jq '.[] | select(.merged_at != null) | [.head.ref, .user.login] | @tsv')"; then
-		return 1
-	fi
+	local pulls="" head author attempt
+	for ((attempt = 1; attempt <= PULLS_ATTEMPTS; attempt++)); do
+		if ! pulls="$(gh api "repos/${REPO}/commits/$1/pulls" \
+			--jq '.[] | select(.merged_at != null) | [.head.ref, .user.login] | @tsv')"; then
+			return 1
+		fi
+		if [ -n "${pulls}" ] || [ "${attempt}" -eq "${PULLS_ATTEMPTS}" ]; then
+			break
+		fi
+		sleep "${PULLS_DELAY_SECONDS}"
+	done
 	while IFS=$'\t' read -r head author; do
 		case "${head}" in
 		"${RELEASE_BRANCH_PREFIX}"*)
