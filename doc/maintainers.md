@@ -7,7 +7,7 @@ Operations, CI and release material for the people who run this repository. User
 | Workflow | Jobs | When |
 |---|---|---|
 | `ci.yml` | `test (floor)`, `test (stable)`, `test-386`, `lint`, `vuln`, `fuzz`, `scripts`, `zizmor` | pull requests, pushes to `main`, weekly |
-| `codeql.yml` | `CodeQL (go)`, `CodeQL (actions)` on pull requests; the shared code-scan workflow on `main` and weekly | as stated |
+| `codeql.yml` | `CodeQL (go)`, `CodeQL (actions)` on the release-please pull request; the shared code-scan workflow on the release commit on `main` and on demand from `main` | once per release |
 | `release.yml` | release-please, `verify-module`, tag audit | pushes to `main` |
 | `tag-guard.yml` | tag audit and issue on failure | `v*` tag push, daily, on demand from `main`, from `release.yml` |
 
@@ -17,7 +17,7 @@ Operations, CI and release material for the people who run this repository. User
 
 - Every action and reusable workflow is pinned to a full SHA with a `# vX.Y.Z` comment; the shared code-scan workflow (`entur/gha-security`) too.
 - `permissions: {}` at the top of every workflow, job-level grants, `persist-credentials: false`, no caches, no secrets, no `pull_request_target`, `GOTOOLCHAIN: local`.
-- CodeQL: pull requests run a local job (`go` manual build, `actions`); `main` and the weekly run use the shared workflow, granted exactly the permission union its jobs declare at the pinned SHA (re-check on every bump). The shared workflow's scanner reads an allowlist from the checked-out tree and can dismiss alerts, so it must not run on pull requests; do not add that allowlist file.
+- CodeQL runs once per release, not on every pull request: the release-please pull request runs a local job (`go` manual build, `actions`); the release commit on `main`, and a manual run from `main`, use the shared workflow, granted exactly the permission union its jobs declare at the pinned SHA (re-check on every bump). CodeQL is therefore not a required check. The shared workflow's scanner reads an allowlist from the checked-out tree and can dismiss alerts, so it must not run on pull requests; do not add that allowlist file.
 - `govulncheck` and `modhash` are `tool` dependencies of the nested `tools/` module, never of the library. golangci-lint runs at an exact version (`v2.15.0`).
 - Dependabot: monthly, 7-day cooldown. `github.com/modelcontextprotocol/go-sdk` has its own group (`mcp-go-sdk`, all update types) and is excluded from the other Go groups, security group included, so SDK behaviour changes always arrive as their own pull request. `ci(deps)`/`chore(deps)` never release.
 
@@ -64,7 +64,7 @@ The allowed authors are `ALLOWED_RELEASE_AUTHORS` at the top of the script. `.gi
 
 The repository is configured to this policy. Its current state is tracked by the owning team, not in this file.
 
-- **`main`:** pull requests with code-owner review and approval of the latest push, squash merge, linear history, signed commits, the CI and code-scanning checks above as required checks, no force pushes or deletion.
+- **`main`:** pull requests with code-owner review and approval of the latest push, squash merge, linear history, signed commits, the CI checks above as required checks (CodeQL is not one; it runs once per release), no force pushes or deletion.
 - **`v*` tags:** no updates, deletions or force pushes; immutable releases.
 - **Actions:** read-only default token, approval for fork pull request workflows, actions pinned to full-length SHAs.
 - **Security features:** private vulnerability reporting, Dependabot alerts and security updates, secret scanning and push protection.
