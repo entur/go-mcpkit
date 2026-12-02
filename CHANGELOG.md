@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.6.0](https://github.com/entur/go-mcpkit/compare/v0.5.0...v0.6.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* consumers need Go 1.27.4 or later (with GOTOOLCHAIN=auto the go command fetches it).
+
+### Bug Fixes
+
+* require Go 1.27.4 for GO-2026-6859 ([#27](https://github.com/entur/go-mcpkit/issues/27)) ([af07b33](https://github.com/entur/go-mcpkit/commit/af07b33882d20ea9df1d6f9b9f3869dc0b5b2b2e))
+
 ## [0.5.0](https://github.com/entur/go-mcpkit/compare/v0.4.0...v0.5.0) (2026-12-01)
 
 
