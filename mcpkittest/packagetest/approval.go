@@ -217,9 +217,16 @@ func (r *rounds) approvedCase(path, title string, c ApprovedCase, check func([]b
 		if want := approvalMessage(title, c.WantReviewBody); ch.message != want {
 			return fmt.Errorf("the question is %q, want %q", ch.message, want)
 		}
-		var got, want any
+		var got any
 		_ = json.Unmarshal(ch.schema, &got)
-		_ = json.Unmarshal([]byte(`{"type":"object","properties":{"approve":{"type":"boolean","title":`+mustQuote(ApprovalQuestion)+`,"default":false}},"required":["approve"]}`), &want)
+		// The expected form, built as a value: the question is data, never spliced into JSON text.
+		want := map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"approve": map[string]any{"type": "boolean", "title": ApprovalQuestion, "default": false},
+			},
+			"required": []any{"approve"},
+		}
 		if !reflect.DeepEqual(got, want) || ch.mode != "form" {
 			return fmt.Errorf("the form is %s %s", ch.mode, ch.schema)
 		}
@@ -401,11 +408,6 @@ func approvalMessage(title, body string) string {
 	}
 	fence := strings.Repeat("`", max(minFence, longest+1))
 	return b.String() + "\n\n" + fence + "\n" + body + "\n" + fence
-}
-
-func mustQuote(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
 }
 
 // publishedTitles returns every listed tool's title on path.
