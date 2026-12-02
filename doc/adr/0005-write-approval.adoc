@@ -4,10 +4,11 @@ Date: 2026-12-02
 
 == Status
 
-Proposed. It amends ADR 0003 only where approval needs it: a write may now declare that a person must approve its
-exact content in the client before its effect, and the kit then supplies that confirmation (ADR 0003, "the kit
-supplies no confirmation service"). Every other rule of ADR 0001 to 0004 stands. Writes without approval keep ADR
-0003's behaviour exactly.
+Proposed. For `Prepare` writes, this ADR replaces ADR 0003's absence of a confirmation service with content-bound,
+client-attested confirmation, never proof that a person approved. It adds the approval gate to the call order,
+introduces an `input_required` control result as an exception to the final result envelope, permits the three
+reserved pre-effect refusal literals as an exception to the unknown-outcome wording rule, and extends catalog and
+observation metadata. Every other rule of ADR 0001 to 0004 stands. Writes without approval keep ADR 0003's behaviour.
 
 == Context
 
@@ -229,8 +230,11 @@ The declaration is the client's claim, verified only by the host's conformance t
 * without invalid UTF-8 or unpaired surrogate escapes, and without trailing data;
 * nested at most 64 deep.
 
-They are schema-validated on a lossless tree, numbers as `json.Number`, with number tokens of at most 128 bytes and a
-decimal exponent of at most 1,024. A failure is invalid input (`output.ErrInvalidArgument`).
+They are schema-validated on a lossless tree, numbers as `json.Number`. Number tokens are at most 128 bytes and their
+explicit decimal exponent has absolute magnitude at most 1,024 (`-1024 <= exponent <= 1024`). Both bounds are enforced
+on the raw numeric lexeme, with overflow-safe bounded parsing, before schema validation or arbitrary-precision
+conversion. Larger magnitudes, huge negative exponents included, are invalid input (`output.ErrInvalidArgument`), as
+is every other failure here.
 
 **Binding.** The binding covers `SHA-256` of the raw argument bytes the kit validates and decodes. A retry with
 reordered keys or different whitespace is a mismatch, by design. The go-sdk client resends the same arguments, and a
@@ -279,7 +283,10 @@ hooks may place different context in front of the sink.
 2. Deploy, then promote it to `Keys[0]`.
 3. Remove the old key five minutes after its last issuance.
 
-Removing a key, or changing `Epoch`, revokes every outstanding challenge.
+Removing a verification key revokes only challenges signed with that key. Changing `Epoch` on every serving replica
+revokes all challenges carrying the previous epoch. Blanket revocation by key replacement requires removing every key
+that could have signed an outstanding challenge. During a rolling change, replicas that still hold the previous epoch
+or verification keys can still admit those challenges.
 
 **Time.** The lifetime is fixed at five minutes: `expires − issued` is exactly 300 s, with overflow-safe arithmetic.
 * `issued` may be at most 30 s in the future.
@@ -289,11 +296,14 @@ Removing a key, or changing `Epoch`, revokes every outstanding challenge.
 === Display
 
 **Message.** The kit forms the elicitation message as:
-* the effective title;
+* the effective title, rendered as literal text: before it is inserted outside the body fence, every ASCII punctuation
+  character, including backslash, `<`, `>`, `&` and backtick, is backslash-escaped under the supported Markdown rules.
+  No raw Markdown or HTML title is inserted, and the published descriptor is unchanged;
 * a blank line;
 * `Text` fenced with a run of backticks one longer than its longest run, and at least three.
 
-A client that renders Markdown therefore shows the body literally, and one that does not shows unambiguous fence
+The final escaped message is bound, and its expansion counts in both the message and the result budgets. A client
+that renders Markdown therefore shows the title and the body literally, and one that does not shows unambiguous fence
 lines. The fence is presentation: it is not proof of faithful rendering, and it does not stop persuasion inside the
 text.
 
@@ -430,6 +440,11 @@ capabilities do. A Microsoft 365 integration without demonstrated MRTR answers U
   manually, and pins the whole question.
 * It counts success only after acceptance, and probes legacy, decline, tamper and crossed answers on isolated fakes.
 * `Check` stays read-only.
+* `catalogtest.Suggestions` supports packages containing `Prepare` declarations as well as legacy writes. Its private,
+  never-served probe satisfies the approval policy and the required host-summary checks with test-only dependencies.
+  It stops before the SDK commit and invokes no `Handle`, module `Prepare` or `Commit`, issuer, authorizer or
+  client-trust callback. This creates no production registration bypass. Regression tests cover read, legacy-write
+  and approval packages, preserve the pins, and prove zero registrations, effects and callbacks.
 
 **Transport.**
 * Unchanged: request-cancellation propagation stays off, and there is no kit-wide timeout. On this transport a
@@ -503,7 +518,8 @@ toolchain and `GOTOOLCHAIN=go1.26.0`, with race, shuffle and 32-bit runs.
    * Plan and question: domain, canonical bytes, message, title, `Question`, schema.
    * Raw arguments, including reordered keys and whitespace.
 7. **Arguments.** Nested duplicates (a later member replacing an earlier object, which a typed decode would merge),
-   escaped-equal names, invalid Unicode, trailing data, depth, number tokens and exponents, and values beyond 2^53.
+   escaped-equal names, invalid Unicode, trailing data, depth, number tokens, exponents at both signs of the boundary
+   and oversized or overflowing exponent spellings, and values beyond 2^53.
 8. **State.**
    * Every field and tag; truncation, oversize and non-canonical base64; an unknown or retired key; constant-time
      comparison.
@@ -520,12 +536,15 @@ toolchain and `GOTOOLCHAIN=go1.26.0`, with race, shuffle and 32-bit runs.
 11. **Failures.** Panics and errors before and after `Commit`; a reserved class returned from `Commit` answers the
     fallback; the step fields survive recovery; with and without an issuer; no content in ordinary observations.
 12. **Display.** Every bound at N−1, N and N+1; fence runs; control, bidi and line-separator characters in the
-    title, `Question` and body; JSON escaping; large SDK metadata; 413 and 429.
+    title, `Question` and body; `<!--`, raw HTML, links, images and fence syntax in the title, with the complete body
+    and target still visible on each supported client surface; JSON escaping; large SDK metadata; 413 and 429.
 13. **Composition and helpers.**
     * `TestHandlerComposition` pins the guard order and the route-context position.
     * The SDK assumptions are pinned: the legacy bridge error, per-request accessors, identical resent arguments,
       content refused alongside input requests, and the ten-invocation cap.
     * `CheckApprovedWrites` and its negative probes; `CheckWrites` and `Check` unchanged.
+    * `catalogtest.Suggestions` on read, legacy-write and approval packages: pins preserved, zero registrations,
+      effects and callbacks.
 
 === Wire contract
 
@@ -551,7 +570,10 @@ writes.
 * A module can require approval of its exact content, and no host can serve that write without it.
 * The approval is bound to the caller, the client, the route, the arguments, the plan and the question shown. A
   tampered, replayed-elsewhere or stale challenge never reaches `Commit`.
-* Clients that cannot answer are refused with host text, never with SDK errors.
+* Calls reaching the tool boundary without the required revision or declared form capability are refused with host
+  text, without attempting the SDK's legacy bridge. A client that declares support may still fail locally or meet SDK
+  parsing or protocol errors before that boundary; those keep their existing handling. Actual client support requires
+  the host's conformance probe.
 * No server state: any replica can redeem a challenge.
 
 === Negative
