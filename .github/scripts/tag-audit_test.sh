@@ -21,7 +21,15 @@ done
 case "${url}" in
 */git/matching-refs/tags/v) printf '%b' "${FAKE_REFS:-}" ;;
 */git/tags/*) printf '%s\n' "${FAKE_PEELED:?}" ;;
-*/commits/*/pulls) printf '%b' "${FAKE_PULLS:-}" ;;
+*/commits/*/pulls)
+	# Counts lookups; the first FAKE_PULLS_EMPTY lookups find no pull request.
+	calls=$(($(cat "${FAKE_STATE:?}/pulls" 2>/dev/null || echo 0) + 1))
+	echo "${calls}" >"${FAKE_STATE}/pulls"
+	if [ "${calls}" -le "${FAKE_PULLS_EMPTY:-0}" ]; then
+		exit 0
+	fi
+	printf '%b' "${FAKE_PULLS:-}"
+	;;
 */commits/*) printf '%s\n' "${FAKE_SUBJECT:?}" ;;
 */compare/*) printf '%s\n' "${FAKE_STATUS:?}" ;;
 */contents/.release-please-manifest.json*)
@@ -48,7 +56,8 @@ failures=0
 check() {
 	local name="$1" want="$2" pattern="$3" out code=0
 	shift 3
-	out="$(env PATH="${work}/bin:${PATH}" REPO=entur/go-mcpkit "$@" bash "${here}/tag-audit.sh" 2>&1)" || code=$?
+	state="$(mktemp -d "${work}/state.XXXXXX")"
+	out="$(env PATH="${work}/bin:${PATH}" FAKE_STATE="${state}" TAG_AUDIT_PULLS_DELAY_SECONDS=0 REPO=entur/go-mcpkit "$@" bash "${here}/tag-audit.sh" 2>&1)" || code=$?
 	if [ "${code}" -ne "${want}" ] || ! grep -q -- "${pattern}" <<<"${out}"; then
 		echo "FAIL ${name}: exit ${code} (want ${want}), output must match ${pattern}:"
 		printf '    %s\n' "${out//$'\n'/$'\n'    }"
@@ -90,6 +99,24 @@ check "forged v99.0.0 (review round 1)" 1 "::error::tag v99.0.0" \
 	"FAKE_STATUS=behind" "FAKE_MANIFEST=0.0.0" "FAKE_PULLS=feature/x\tsomeone\n"
 check "one bad tag fails the audit" 1 "::error::tag v99.0.0" "${genuine[@]}" \
 	"FAKE_REFS=refs/tags/v0.1.0\tcommit\t${sha}\nrefs/tags/v99.0.0\tcommit\t${sha}\n"
+
+check "pull request linked only after two empty lookups" 0 ": ok" "${genuine[@]}" "FAKE_PULLS_EMPTY=2"
+if [ "$(cat "${state}/pulls")" != 3 ]; then
+	echo "FAIL late link: $(cat "${state}/pulls") lookups, want 3"
+	failures=$((failures + 1))
+fi
+check "pull request never linked" 1 "did not come from a merged release-please pull request" \
+	"${genuine[@]}" "FAKE_PULLS="
+if [ "$(cat "${state}/pulls")" != 6 ]; then
+	echo "FAIL never linked: $(cat "${state}/pulls") lookups, want 6"
+	failures=$((failures + 1))
+fi
+check "a wrong pull request fails without retrying" 1 "did not come from a merged release-please pull request" \
+	"${genuine[@]}" "FAKE_PULLS=feature/notes\tsomeone\n"
+if [ "$(cat "${state}/pulls")" != 1 ]; then
+	echo "FAIL wrong pull request: $(cat "${state}/pulls") lookups, want 1"
+	failures=$((failures + 1))
+fi
 
 if [ "${failures}" -ne 0 ]; then
 	echo "${failures} case(s) failed"
