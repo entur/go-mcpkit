@@ -10,8 +10,6 @@ Use an AI assistant to draft your contribution. Humans choose the problem, guide
 
 Documentation, translations, and discussion may combine human and AI authorship.
 
-Inspired by the [apt-cacher-ultra contribution policy](https://github.com/linsomniac/apt-cacher-ultra/blob/main/CONTRIBUTING.md).
-
 ## Checks
 
 ```sh
