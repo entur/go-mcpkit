@@ -22,7 +22,6 @@ GOARCH=386 go test ./...                     # 32-bit
 golangci-lint run                            # v2.15.0
 go -C tools tool govulncheck -C .. ./...
 actionlint && uvx zizmor@1.31.1 --offline .github/
-shellcheck .github/scripts/*.sh && bash .github/scripts/tag-audit_test.sh
 ```
 
 Tests never use the network and stay quick.

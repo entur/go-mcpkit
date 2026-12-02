@@ -6,10 +6,9 @@ Operations, CI and release material for the people who run this repository. User
 
 | Workflow | Jobs | When |
 |---|---|---|
-| `ci.yml` | `test (floor)`, `test (stable)`, `test-386`, `lint`, `vuln`, `fuzz`, `scripts`, `zizmor` | pull requests, pushes to `main`, weekly |
+| `ci.yml` | `test (floor)`, `test (stable)`, `test-386`, `lint`, `vuln`, `fuzz`, `zizmor` | pull requests, pushes to `main`, weekly |
 | `codeql.yml` | `CodeQL (go)`, `CodeQL (actions)` on the release-please pull request; the shared code-scan workflow on the release commit on `main` and on demand from `main` | once per release |
-| `release.yml` | release-please, `verify-module`, tag audit | pushes to `main` |
-| `tag-guard.yml` | tag audit and issue on failure | `v*` tag push, daily, on demand from `main`, from `release.yml` |
+| `release.yml` | release-please, `verify-module` | pushes to `main` |
 
 `test (floor)` runs the exact Go version in `go.mod`'s `go` directive, and `test (stable)` the latest Go release. The weekly run refreshes the vulnerability data. `fuzz` runs the `enturauth` token parser's fuzz target for 20 s.
 
@@ -28,8 +27,7 @@ Operations, CI and release material for the people who run this repository. User
    - downloads the version through proxy.golang.org, which records it in sum.golang.org;
    - checks that its `h1:` hash equals `modhash -rev <tag>` of the tagged tree;
    - runs `gh release verify`.
-3. The release workflow then runs the tag audit explicitly, because a tag pushed with `GITHUB_TOKEN` does not trigger `tag-guard.yml`.
-4. **A bad release** is fixed forward:
+3. **A bad release** is fixed forward:
    - a `fix:` pull request adds `retract vX.Y.Z // reason` to `go.mod`;
    - a maintainer edits the GitHub release title to say "retracted";
    - tags are never deleted or moved.
@@ -48,17 +46,6 @@ Evidence (release-please source and docs, checked 2026-11-17; `release-please-ac
 - `bump-minor-pre-major: true` keeps later breaking changes below 1.0.0 as minor bumps; moving to 1.0.0 is then a deliberate `Release-As: 1.0.0`.
 
 This was not run against GitHub from this repository; confirm that the first release pull request is titled `chore(main): release 0.1.0`. If it proposes anything else, do not merge it. Use the fallback: put a `Release-As: 0.1.0` footer in the body of the first feature pull request's squash message (release-please README, "How do I change the version number?": a `Release-As: x.x.x` footer on a commit to the default branch makes the release pull request use that version), or push an empty commit with that footer. After the first release, `initial-version` is inert and may stay.
-
-## Tag audit
-
-`.github/scripts/tag-audit.sh` checks every `v*` tag with read-only API calls. Each tag must point at a commit that:
-
-- has the release-please release subject for its version;
-- is on `main`;
-- records that version in `.release-please-manifest.json`;
-- came from a merged `release-please--branches--main` pull request by an allowed author.
-
-The allowed authors are `ALLOWED_RELEASE_AUTHORS` at the top of the script. `.github/scripts/tag-audit_test.sh` tests the script against a fake `gh`. A failed audit opens an issue. The audit detects stray tags after they are created; it does not prevent their publication or consumption.
 
 ## Repository settings
 

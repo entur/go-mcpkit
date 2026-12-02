@@ -67,15 +67,3 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: gh release verify "${TAG}"
-
-  # A tag created with GITHUB_TOKEN does not trigger tag-guard.yml's push
-  # event, so the release audits all tags explicitly.
-  tag-audit:
-    needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
-    permissions:
-      contents: read
-      issues: write
-    # "./" runs the called workflow from the caller's commit, the same as
-    # "$/" for a same-repository call; actionlint 1.7.12 rejects "$/".
-    uses: ./.github/workflows/tag-guard.yml # zizmor: ignore[self-repository]
