@@ -147,15 +147,16 @@ func TestEveryPackagedToolHasReviewedWording(t *testing.T) {
 }
 ```
 
-An `Admit` check that refuses a tool without an entry works too; keep the test either way.
+An `Admit` check that refuses a missing or stale entry can own this guarantee instead. Then test that check once (a
+tool without a reviewed entry is refused) and drop the coverage loop.
 
 **Catalog goldens**: one file per endpoint and profile, for example `testdata/catalog/<endpoint>.<profile>.json`,
 compared byte for byte in a host test with the output of `Render`. Update them only through a reviewed diff.
 
-**A decision record** in the host repository (for example `docs/tool-wording/<package>.md`): endpoint and profiles,
-module path and selected version (or replacement), and per tool the suggested and chosen wording, `Based`, the
-decision (as is, improved, new), the neighbours it was compared with and why the wording distinguishes it, the
-effect checks for writes, and the tests run.
+**The reasons, in the pull request**: endpoint and profiles, module path and selected version (or replacement), and
+per changed tool the decision (as is, improved, new), the neighbours it was compared with and why the wording
+distinguishes it, and the effect checks for writes. The `Wording` entries and the catalog goldens are the durable
+record; add a note in the host repository only for a lasting decision they cannot explain.
 
 ## Never
 
@@ -171,5 +172,5 @@ effect checks for writes, and the tests run.
 ## On a dependency bump
 
 A stale pin fails `AddPackage` with the package, the tool and both pins. Re-run `Suggestions`, review the new
-suggestion against the neighbours as above, update the entry and its `Based`, the golden and the decision record
-together. Review the module's code, schema and effect changes too: the pin does not cover them.
+suggestion against the neighbours as above, update the entry, its `Based` and the golden together, and give the
+reasons in the pull request. Review the module's code, schema and effect changes too: the pin does not cover them.
