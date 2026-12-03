@@ -103,6 +103,14 @@ model sends. The host enforces entitlement, quotas and, where needed, trusted ap
 anything is persisted. Model arguments and descriptor hints are never approval; the kit supplies no confirmation
 service.
 
+*Amendment (2026-12-03).* A host-managed `Handle` write on a protected endpoint with a `WritePolicy` and no
+`Approval` may persist a bounded, expiring draft after checking entitlement and staging quotas. The host
+consumes the draft at most once. It commits the proposed effect only after separately authenticating the same
+verified user, obtaining their explicit approval of the exact content, and checking entitlement and quotas for
+the effect. The host deletes the proposal data on decision, rejects expired drafts immediately, and removes
+expired proposal data within its retention bound. Staging is an additive write and follows the existing write
+admission, annotation and unknown-outcome rules. ADR 0005's `Prepare` remains free of effects.
+
 === A failure is not proof that nothing was written
 
 A write can commit before a later step fails: the handler returns an error after its sink accepted the record, a
