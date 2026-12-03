@@ -172,7 +172,8 @@ suggestions, schemas and effects at the selected version; wire the package in a 
 catalogs before and after on both profiles; compare every new tool with every neighbour (purpose, scope, vocabulary,
 inputs and outputs, when to choose another tool, read versus write, honest limits, length); decide per tool **as
 is**, **improved** or **new** (supplying missing prose, never inventing a tool), with a pin for every tool; write the
-host's `Wording` entries, the goldens and a decision record in the host repository; add a host test (or `Admit`
+host's `Wording` entries and goldens in the host repository, with the reasons in the pull request and a host note
+only for a lasting decision those artifacts cannot explain; add a host test (or `Admit`
 check) that requires a valid wording entry for every tool of each package the skill manages, so a dependency bump
 that adds a tool fails until that tool is reviewed and pinned; optionally draft a generic upstream suggestion for the
 module owners without posting it unasked.

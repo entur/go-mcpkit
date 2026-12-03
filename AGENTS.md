@@ -8,6 +8,7 @@ Follow [entur/ai](https://github.com/entur/ai) ([CONVENTIONS.md](https://github.
 - Security paths (see `CODEOWNERS`) are never auto-merged.
 - No mutable package-level state, no `init`. The exceptions are sentinel errors (`var ErrX = errors.New(...)`), the one test hook in `internal/kittest` (an `atomic.Pointer`, set only through `mcpkittest`, which only `_test.go` files import) and the process-wide `sync.Once` that reports an unsupported write deadline once in `httpguard`.
 - Dev tools live in `tools/`, never in the root `go.mod`.
+- New exported API, options and `mcpkittest` helpers ship once a named consumer's change is drafted (an untracked `go.work`), not ahead of it.
 - HTTP is served only through `Handler` (`http.go`). Its guard order is a security boundary, pinned by `TestHandlerComposition`; a `ResponseWriter` wrapper must implement `Unwrap() http.ResponseWriter`.
 - Every tool registers through the one core in `tool.go`; nothing else calls the SDK's `AddTool`. Descriptors, schemas and content are snapshotted at registration; interface-held values are frozen as their JSON, and a value that cannot be snapshotted is a registration error.
 - Workflows: every `uses:` pinned to a full SHA with a `# vX.Y.Z` comment; `permissions: {}` at the top, job-level grants, `persist-credentials: false`, no caches, no secrets. Run `actionlint` and `zizmor` after changes.

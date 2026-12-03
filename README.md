@@ -88,7 +88,7 @@ err := ep.AddPackage(records.Tools(deps), mcpkit.HostPolicy{Wording: map[string]
 
 `mcpkittest/catalogtest` supports the review in the host's tests: `Suggestions` returns a package's suggested wording and pins, and `Render` turns `Endpoint.Catalog()` (every committed tool of an endpoint, direct and packaged) into a stable JSON document per profile, compared with a committed golden. Build the endpoints with the host's normal registration function and fake dependencies; no HTTP handler or client is needed.
 
-This module ships the workflow as an agent skill, [skills/add-mcp-package/SKILL.md](skills/add-mcp-package/SKILL.md): resolve the selected kit version, read the module, render the catalogs, compare every new tool with its neighbours, decide and pin each tool's wording, and keep the goldens, a coverage test and a decision record in the host repository. A module path alone does not make an agent find the skill, so start the request with:
+This module ships the workflow as an agent skill, [skills/add-mcp-package/SKILL.md](skills/add-mcp-package/SKILL.md): resolve the selected kit version, read the module, render the catalogs, compare every new tool with its neighbours, decide and pin each tool's wording, and keep the goldens and a coverage test in the host repository, with the reasons in the pull request. A module path alone does not make an agent find the skill, so start the request with:
 
 > Add &lt;module&gt; to the MCP server; first read the add-mcp-package skill of the go-mcpkit version this module selects.
 
