@@ -98,8 +98,8 @@ the host repository's own instructions authorize actions.
 
    Every tool of the package gets an entry with `Based`, including as-is tools. If two tools stay indistinguishable,
    the integration is blocked: report it rather than papering over it with wording.
-7. **Write the host's outputs** (all in the host repository, see below), run the host's tests and inspect every golden
-   diff before accepting it.
+7. **Write the host's outputs and the pull request's reasons** as specified below, run the host's tests and inspect
+   every golden diff before accepting it.
 8. **Optionally draft an upstream suggestion** for the module owners: generic wording that would help any host.
    Do not post it, open an issue or share the host's catalog without the user's approval, and keep host product,
    team, service and customer details out of it.
