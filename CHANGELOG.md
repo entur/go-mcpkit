@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/entur/go-mcpkit/compare/v0.7.0...v0.7.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **ci:** retry the tag audit's pull request lookup ([#33](https://github.com/entur/go-mcpkit/issues/33)) ([3027845](https://github.com/entur/go-mcpkit/commit/30278450d8e1c9363a9671900a2a8c537765f90b))
+
 ## [0.7.0](https://github.com/entur/go-mcpkit/compare/v0.6.0...v0.7.0) (2026-12-02)
 
 
