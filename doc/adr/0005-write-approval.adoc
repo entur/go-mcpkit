@@ -306,6 +306,15 @@ or verification keys can still admit those challenges.
 * The state is valid only while `now < expires`.
 * No renewal.
 
+*Amendment (2026-12-03).* The lifetime is a host choice: `Approval.Lifetime`, zero for the 300 s default, otherwise
+whole seconds from 1 minute to 7 days; a value outside refuses registration. A stateless server cannot see a client
+session, and a person may answer a day later. `expires − issued` must equal the endpoint's lifetime on issue and on
+verification, so changing it refuses challenges issued under the previous value. A longer lifetime widens the
+replay window for the same verified principal, endpoint, tool, arguments and plan; the sink's uniqueness and erasure
+suppression must cover it. Rotation removes an old key no earlier than one lifetime after its last issuance. Changing
+`Epoch` still revokes every outstanding challenge at once. This supersedes the fixed five minutes wherever this ADR
+states them.
+
 === Display
 
 **Message.** The kit forms the elicitation message as:
