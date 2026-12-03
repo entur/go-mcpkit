@@ -32,12 +32,18 @@ func config() enturauth.Config {
 
 func start(t *testing.T, ctx context.Context, a0 *enturauthtest.Auth0, cfg enturauth.Config) *enturauth.Authenticator {
 	t.Helper()
+	warmKey(a0, cfg)
 	a, err := enturauth.New(a0.Context(ctx), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return a
 }
+
+// warmKey has the stand-in generate cfg's issuer key now. Generated inside
+// New's first fetch, an RSA key can take longer than the fetch timeout on a
+// slow runner (386), and New then starts without a key.
+func warmKey(a0 *enturauthtest.Auth0, cfg enturauth.Config) { a0.Token(a0.Claims(cfg)) }
 
 // serve sends one request with the given Authorization values through a's
 // middleware and returns the response and the request the next handler got.
@@ -81,6 +87,7 @@ func checkResponse(t *testing.T, name string, rec *httptest.ResponseRecorder, wh
 func TestNew(t *testing.T) {
 	t.Parallel()
 	a0 := enturauthtest.New(t)
+	warmKey(a0, config()) // every accepted case below uses this issuer
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
 	deadline, stop := context.WithTimeout(t.Context(), time.Hour)
