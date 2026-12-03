@@ -298,8 +298,9 @@ hooks may place different context in front of the sink.
 **Rotation:**
 1. Add the new key to the ring, after `Keys[0]`.
 2. Deploy, then promote it to `Keys[0]`.
-3. Keep the old key verifying until the last challenge it signed can no longer be redeemed: its last issuance plus
-   the lifetime in force at that issuance, plus the largest clock difference between replicas.
+3. Keep the old key verifying until the last challenge it signed can no longer be redeemed: the latest expiry among
+   the challenges it signed (each issuance plus the lifetime in force at that issuance), plus the largest clock
+   difference between replicas.
 
 Removing a verification key revokes only challenges signed with that key. To revoke every challenge, use a fresh
 `Epoch`: it refuses redemptions that start once every serving replica uses it. Until then a replica that still holds
