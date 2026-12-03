@@ -136,7 +136,8 @@ type Approval struct {
 	// bytes. Never taken from a request.
 	Audience string
 	// Epoch is the host's approval-policy version: non-blank, at most 128
-	// bytes. Changing it invalidates every outstanding challenge.
+	// bytes. A fresh value revokes every outstanding challenge once every
+	// serving replica uses it.
 	Epoch string
 	// Keys holds 1 to 4 keys. Keys[0] signs; every key verifies.
 	Keys []ApprovalKey
@@ -150,6 +151,9 @@ type Approval struct {
 	TrustClient func(context.Context) error
 	// Question labels the approval checkbox: one line, at most 256 bytes.
 	Question string
+	// Lifetime of a challenge: zero for 300 s, otherwise whole seconds from
+	// 1 minute to 7 days (amended 2026-12-03).
+	Lifetime time.Duration
 }
 
 var (
@@ -294,26 +298,27 @@ hooks may place different context in front of the sink.
 **Rotation:**
 1. Add the new key to the ring, after `Keys[0]`.
 2. Deploy, then promote it to `Keys[0]`.
-3. Remove the old key five minutes after its last issuance.
+3. Keep the old key verifying until the last challenge it signed can no longer be redeemed: its last issuance plus
+   the lifetime in force at that issuance, plus the largest clock difference between replicas.
 
-Removing a verification key revokes only challenges signed with that key. Changing `Epoch` on every serving replica
-revokes all challenges carrying the previous epoch. Blanket revocation by key replacement requires removing every key
-that could have signed an outstanding challenge. During a rolling change, replicas that still hold the previous epoch
-or verification keys can still admit those challenges.
+Removing a verification key revokes only challenges signed with that key. To revoke every challenge, use a fresh
+`Epoch`: it refuses redemptions that start once every serving replica uses it. Until then a replica that still holds
+the previous epoch or key can admit those challenges, and a commit already admitted is unaffected. Blanket revocation
+by key replacement requires removing every key that could have signed an outstanding challenge.
 
-**Time.** The lifetime is fixed at five minutes: `expires − issued` is exactly 300 s, with overflow-safe arithmetic.
+**Time.** The lifetime is the host's `Approval.Lifetime`: zero for 300 s, otherwise whole seconds from 1 minute to 7
+days; any other value refuses registration. `expires − issued` must equal the verifying replica's lifetime, with
+overflow-safe arithmetic.
 * `issued` may be at most 30 s in the future.
 * The state is valid only while `now < expires`.
 * No renewal.
+* Replicas with different lifetimes reject each other's challenges, even with a shared key. A lifetime change
+  refuses challenges issued under the previous value, and rolling it back makes those still unexpired eligible
+  again. It is not a revocation; a fresh `Epoch` is.
 
-*Amendment (2026-12-03).* The lifetime is a host choice: `Approval.Lifetime`, zero for the 300 s default, otherwise
-whole seconds from 1 minute to 7 days; a value outside refuses registration. A stateless server cannot see a client
-session, and a person may answer a day later. `expires − issued` must equal the endpoint's lifetime on issue and on
-verification, so changing it refuses challenges issued under the previous value. A longer lifetime widens the
-replay window for the same verified principal, endpoint, tool, arguments and plan; the sink's uniqueness and erasure
-suppression must cover it. Rotation removes an old key no earlier than one lifetime after its last issuance. Changing
-`Epoch` still revokes every outstanding challenge at once. This supersedes the fixed five minutes wherever this ADR
-states them.
+*Amendment (2026-12-03).* The lifetime, fixed at 300 s before, is a host choice: a stateless server cannot see a
+client session, and a person may answer a day later. A longer lifetime widens the replay window for the same verified
+principal, endpoint, tool, arguments and plan; the sink's uniqueness and erasure suppression must cover it.
 
 === Display
 
@@ -377,7 +382,7 @@ guards → Started{Continuation} → issue T → endpoint Authorize → package 
      state empty, over 512, bad base64, length or version; inputResponses nil or empty
                                                                        → Invalid   [Malformed]
      no key verifies the outer tag                                     → Invalid   [Unverified]
-     expires − issued ≠ 300 s, issued > now + 30 s, now ≥ expires      → Invalid   [Expired]
+     expires − issued ≠ lifetime, issued > now + 30 s, now ≥ expires   → Invalid   [Expired]
      r := inputResponses["mcpkit.approval." + nonce]; other keys ignored
      r missing or not an elicitation result                            → Invalid   [Malformed]
      decline, cancel, or accept with approve false or absent           → Declined  [Declined]
@@ -473,12 +478,12 @@ capabilities do. A Microsoft 365 integration without demonstrated MRTR answers U
   client disconnect does not abort `Commit`.
 * The host bounds its callbacks and sink I/O with finite deadlines and honours `ctx`.
 * The kit checks `ctx.Err()` and the expiry immediately before `Commit`.
-* Human think time falls between requests and is bounded by the five-minute lifetime.
+* Human think time falls between requests and is bounded by the lifetime.
 
 === Trust
 
 The kit verifies a **client-attested confirmation of the exact text**. A client answered `accept` with
-`{"approve": true}` to a challenge this deployment issued within five minutes, for the same audience, epoch,
+`{"approve": true}` to a challenge this deployment issued within its lifetime, for the same audience, epoch,
 endpoint, route, profile, verified principal (including the OAuth client), package, tool, raw arguments, prepared
 plan and complete question. Both `Authorize` checks and `TrustClient` passed in that same request.
 
@@ -503,7 +508,7 @@ A host that sets `Approval`:
 * **Conformance probe.** Records a test per client surface and version: the actual build, flags, OAuth client and
   per-request capabilities; full rendering; tick, decline, cancel and expiry; and the autonomous, hook and reviewer
   modes. It repeats the test on major client upgrades.
-* **Replay within the TTL.** Identical accepted retries may run, sequentially or concurrently, until the state
+* **Replay within the lifetime.** Identical accepted retries may run, sequentially or concurrently, until the state
   expires; each is authorised again. A decline does not revoke copied state. The sink must therefore enforce durable,
   atomic uniqueness and compare collisions across replicas and restarts, and erasure suppression must cover the
   window. Neither single use nor exactly once is provided.
@@ -608,7 +613,8 @@ writes.
 * A client without 2026-07-28 form elicitation cannot use approval-required writes. That includes any Microsoft 365
   Copilot integration that has not demonstrated support in its conformance test.
 * A client that re-serialises arguments between rounds cannot approve until a follow-up ADR.
-* Each approved write costs two authorised requests, and an approval expires after five minutes.
+* Each approved write costs two authorised requests, and an approval expires after its lifetime
+  (five minutes by default).
 * New exported fields on `WriteTool`, `WritePolicy`, `ToolInfo`, `Start` and `Completion` break unkeyed composite
   literals. The release notes list them.
 * Modules move from `Handle` to `Prepare` and `Commit`, and hosts add keys, a principal, client trust and three
@@ -643,7 +649,8 @@ writes.
 * a required `TrustClient`, rather than `Authorize` alone;
 * refusal literals resolved and frozen from the catalog, with reserved classes barred after `Commit`, rather than
   three endpoint strings;
-* a fixed five-minute lifetime, rather than a configurable one of up to ten minutes;
+* a fixed five-minute lifetime, rather than a configurable one of up to ten minutes (amended 2026-12-03:
+  configurable, 1 minute to 7 days);
 * `Text` of at most 8 KiB, rather than 16 KiB;
 * `Epoch` kept, rather than relying on key removal alone;
 * the profile in the binding, although an endpoint has one.
