@@ -103,6 +103,12 @@ model sends. The host enforces entitlement, quotas and, where needed, trusted ap
 anything is persisted. Model arguments and descriptor hints are never approval; the kit supplies no confirmation
 service.
 
+*Amendment (2026-12-03).* "Before anything is persisted" means before the effect. A host may persist a bounded,
+expiring draft of a proposal before approval when only a separately authenticated approval of that exact content, by
+the same verified user, can commit the effect. The draft is redeemed once, and deleted at the decision or when it
+expires. The call that stages it is still a write: it changes host state, so it keeps the write hints, and its failure
+texts follow the unknown-outcome rule below. The kit's own approval (ADR 0005) is unchanged.
+
 === A failure is not proof that nothing was written
 
 A write can commit before a later step fails: the handler returns an error after its sink accepted the record, a
