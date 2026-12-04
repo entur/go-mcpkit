@@ -2,6 +2,7 @@ package mcpkit
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -81,6 +82,12 @@ type Approval struct {
 	// Question labels the approval checkbox: one line of at most 256 bytes,
 	// under the same character rules as WritePlan.Text.
 	Question string
+	// Lifetime is how long a challenge stays valid: zero means 5 minutes;
+	// otherwise whole seconds from 1 minute to 7 days. A longer lifetime
+	// widens the window in which the same principal can replay an accepted
+	// answer, and a rotated-out key must keep verifying for at least it.
+	// Changing it refuses the challenges issued under the previous value.
+	Lifetime time.Duration
 }
 
 var (
@@ -148,8 +155,11 @@ const (
 	approvalTag      = "go-mcpkit/write-approval/v1"
 	approvalPrefix   = "mcpkit.approval."
 	approvalVersion  = 1
-	approvalTTL      = 300 // seconds, exactly expires − issued
-	approvalSkew     = 30  // seconds an issue time may lie in the future
+	approvalSkew     = 30 // seconds an issue time may lie in the future
+
+	defaultApprovalLifetime = 5 * time.Minute
+	minApprovalLifetime     = time.Minute
+	maxApprovalLifetime     = 7 * 24 * time.Hour
 
 	maxApprovalKeys      = 4
 	maxKeyIDBytes        = 32
@@ -200,6 +210,7 @@ type approvalPolicy struct {
 	principal       func(context.Context) (string, error)
 	trust           func(context.Context) error
 	schema          json.RawMessage // the form's requestedSchema
+	ttl             uint64          // seconds, exactly expires − issued
 	now             func() time.Time
 }
 
@@ -222,8 +233,12 @@ func freezeApproval(a *Approval) (*approvalPolicy, error) {
 		return nil, errors.New("approval needs Principal and TrustClient")
 	case len(a.Question) > maxQuestionBytes || !displayable(a.Question, true):
 		return nil, errors.New("approval question must be one displayable line of at most 256 bytes")
+	case a.Lifetime != 0 && (a.Lifetime < minApprovalLifetime || a.Lifetime > maxApprovalLifetime || a.Lifetime%time.Second != 0):
+		return nil, errors.New("approval lifetime must be zero or whole seconds from 1 minute to 7 days")
 	}
-	p := &approvalPolicy{audience: a.Audience, epoch: a.Epoch, principal: a.Principal, trust: a.TrustClient, now: time.Now}
+	lifetime := cmp.Or(a.Lifetime, defaultApprovalLifetime)
+	p := &approvalPolicy{audience: a.Audience, epoch: a.Epoch, principal: a.Principal, trust: a.TrustClient,
+		ttl: uint64(max(lifetime/time.Second, 0)), now: time.Now}
 	for i, k := range a.Keys {
 		switch {
 		case !keyID(k.ID):
@@ -545,7 +560,7 @@ func (g *gate) run(ctx context.Context, c *callee, req *mcp.CallToolRequest, raw
 	key := g.policy.keys[i]
 	o.approvalOf = s.parent
 	now := g.policy.unixNow()
-	if s.expires < s.issued || s.expires-s.issued != approvalTTL || s.issued > now+approvalSkew || now >= s.expires {
+	if s.expires < s.issued || s.expires-s.issued != g.policy.ttl || s.issued > now+approvalSkew || now >= s.expires {
 		refuse(ApprovalExpired, textInvalid)
 		return
 	}
@@ -603,7 +618,7 @@ func (g *gate) challenge(ctx context.Context, c *callee, raw json.RawMessage, in
 	}
 	key := g.policy.keys[0]
 	s := state{kid: key.id, issued: g.policy.unixNow(), parent: o.token}
-	s.expires = s.issued + approvalTTL
+	s.expires = s.issued + g.policy.ttl
 	_, _ = rand.Read(s.nonce[:])
 	s.binding = g.binding(key, bound, raw, p, message, s)
 	body := s.encode()

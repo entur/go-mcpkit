@@ -158,6 +158,7 @@ type afxConfig struct {
 	noIssuer                               bool
 	limiter                                *httpguard.SubjectLimiter
 	bodyBytes                              int64
+	lifetime                               time.Duration
 }
 
 // afx serves one approval endpoint at one or more paths: the direct write
@@ -204,7 +205,7 @@ func newAFX(t *testing.T, cfg afxConfig) *afx {
 	}
 	b := New(opts)
 	approval := &Approval{Audience: or(cfg.audience, "notes.example/test"), Epoch: or(cfg.epoch, "1"),
-		Keys: cfg.keys, Question: or(cfg.question, noteQuestion),
+		Keys: cfg.keys, Question: or(cfg.question, noteQuestion), Lifetime: cfg.lifetime,
 		Principal: func(ctx context.Context) (string, error) {
 			f.note("principal")
 			p, _ := ctx.Value(principalKey{}).(string)
@@ -870,8 +871,8 @@ func TestApprovalState(t *testing.T) {
 		}
 	}
 
-	// Times, on the fixture's clock.
-	const t0 = 1_900_000_000
+	// Times, on the fixture's clock, under the default lifetime.
+	const t0, ttl = 1_900_000_000, 300
 	principal := "issuer subject org client"
 	for _, tc := range []struct {
 		name   string
@@ -879,15 +880,15 @@ func TestApprovalState(t *testing.T) {
 		mutate func(*state)
 		step   ApprovalStep
 	}{
-		{"just in time", t0 + approvalTTL - 1, nil, ApprovalGranted},
-		{"exact expiry", t0 + approvalTTL, nil, ApprovalExpired},
+		{"just in time", t0 + ttl - 1, nil, ApprovalGranted},
+		{"exact expiry", t0 + ttl, nil, ApprovalExpired},
 		{"issued 30 s ahead", t0 - approvalSkew, nil, ApprovalGranted},
 		{"issued 31 s ahead", t0 - approvalSkew - 1, nil, ApprovalExpired},
 		{"lifetime 301 s", t0, func(s *state) { s.expires++ }, ApprovalExpired},
 		{"lifetime 299 s", t0, func(s *state) { s.expires-- }, ApprovalExpired},
 		{"inverted", t0, func(s *state) { s.issued, s.expires = s.expires, s.issued }, ApprovalExpired},
-		{"overflowing", t0, func(s *state) { s.issued, s.expires = ^uint64(0)-100, approvalTTL-101 }, ApprovalExpired},
-		{"renewed", t0 + approvalTTL + 10, func(s *state) { s.issued, s.expires = t0+approvalTTL, t0+2*approvalTTL }, ApprovalMismatch},
+		{"overflowing", t0, func(s *state) { s.issued, s.expires = ^uint64(0)-100, ttl-101 }, ApprovalExpired},
+		{"renewed", t0 + ttl + 10, func(s *state) { s.issued, s.expires = t0+ttl, t0+2*ttl }, ApprovalMismatch},
 	} {
 		f.clock.Store(t0)
 		ch := f.ask(acall{tool: "note"})
@@ -904,7 +905,7 @@ func TestApprovalState(t *testing.T) {
 	f.clock.Store(t0)
 	ch = f.ask(acall{tool: "note"})
 	f.sink.plan = func(context.Context, noteIn) (WritePlan[noteOut], error) {
-		f.clock.Store(t0 + approvalTTL)
+		f.clock.Store(t0 + ttl)
 		f.sink.plan = nil
 		return f.sink.prepare(context.Background(), noteIn{Text: "hello"})
 	}
@@ -914,6 +915,34 @@ func TestApprovalState(t *testing.T) {
 	}
 	if _, c := f.sink.counts(); c != 2 {
 		t.Errorf("%d commits, want 2", c)
+	}
+}
+
+// TestApprovalLifetime: a configured lifetime replaces the default at both
+// ends, and a state minted under another lifetime is refused.
+func TestApprovalLifetime(t *testing.T) {
+	const t0, ttl = 1_900_000_000, 48 * 60 * 60
+	f := newAFX(t, afxConfig{lifetime: 48 * time.Hour})
+	for _, tc := range []struct {
+		name   string
+		at     int64
+		mutate func(*state)
+		step   ApprovalStep
+	}{
+		{"just in time", t0 + ttl - 1, nil, ApprovalGranted},
+		{"exact expiry", t0 + ttl, nil, ApprovalExpired},
+		{"default lifetime", t0, func(s *state) { s.expires = s.issued + 300 }, ApprovalExpired},
+	} {
+		f.clock.Store(t0)
+		ch := f.ask(acall{tool: "note"})
+		if tc.mutate != nil {
+			ch.state = f.reseal(ch.state, "/notes", "issuer subject org client", tc.mutate)
+		}
+		f.clock.Store(tc.at)
+		f.redeem(acall{tool: "note"}, ch, accept(ch))
+		if got := f.last().Approval; got != tc.step {
+			t.Errorf("%s: step %v, want %v", tc.name, got, tc.step)
+		}
 	}
 }
 
@@ -1145,6 +1174,10 @@ func TestApprovalRegistration(t *testing.T) {
 		"two-line question": func(a *Approval) { a.Question = "a\nb" },
 		"long question":     func(a *Approval) { a.Question = strings.Repeat("q", 257) },
 		"bidi question":     func(a *Approval) { a.Question = "q\u202e" },
+		"negative lifetime": func(a *Approval) { a.Lifetime = -time.Minute },
+		"short lifetime":    func(a *Approval) { a.Lifetime = time.Minute - time.Second },
+		"long lifetime":     func(a *Approval) { a.Lifetime = 7*24*time.Hour + time.Second },
+		"fractional second": func(a *Approval) { a.Lifetime = time.Minute + time.Millisecond },
 	} {
 		a := policy()
 		mutate(a)
@@ -1156,6 +1189,13 @@ func TestApprovalRegistration(t *testing.T) {
 	a256.Question = strings.Repeat("q", 256)
 	if _, err := endpoint(a256); err != nil {
 		t.Errorf("a 256-byte question: %v", err)
+	}
+	for _, l := range []time.Duration{time.Minute, 7 * 24 * time.Hour} {
+		a := policy()
+		a.Lifetime = l
+		if _, err := endpoint(a); err != nil {
+			t.Errorf("lifetime %v: %v", l, err)
+		}
 	}
 	if _, err := New(Options{}).Endpoint("e", EndpointOptions{Implementation: mcp.Implementation{Name: "e"}, Access: PublicReadOnly("open"),
 		Instructions: instructions(t), Writes: &WritePolicy{Authorize: allowWrites, Approval: policy()}}); err == nil {
