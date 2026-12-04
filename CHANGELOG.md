@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/entur/go-mcpkit/compare/v0.7.1...v0.8.0) (2026-12-04)
+
+
+### Features
+
+* let a host choose the approval lifetime ([#39](https://github.com/entur/go-mcpkit/issues/39)) ([5935c9a](https://github.com/entur/go-mcpkit/commit/5935c9a035c5fa6aa57ad53db7fca622c0666f57))
+
 ## [0.7.1](https://github.com/entur/go-mcpkit/compare/v0.7.0...v0.7.1) (2026-12-03)
 
 
