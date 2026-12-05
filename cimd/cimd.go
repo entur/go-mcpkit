@@ -64,8 +64,8 @@ func ValidClientID(raw string) bool {
 
 // parseClientID applies the identifier grammar: at most 512 bytes of
 // printable ASCII without space, backslash or '#'; the exact prefix
-// https://; no userinfo; a DNS host name with a dot (no IP literal, no
-// localhost, no trailing dot); no port or exactly :443; a path other than
+// https://; no userinfo; a DNS host name with a dot and no empty label (no
+// IP literal, no name under .localhost, no trailing dot); no port or exactly :443; a path other than
 // "/" with no "." or ".." segment, literal or percent-encoded. The ID is
 // never normalised.
 func parseClientID(raw string) (*url.URL, bool) {
@@ -85,8 +85,8 @@ func parseClientID(raw string) (*url.URL, bool) {
 		return nil, false
 	}
 	host := strings.ToLower(u.Hostname())
-	if strings.ContainsAny(host, "%[]:") || !strings.Contains(host, ".") || strings.HasSuffix(host, ".") ||
-		host == "localhost" || strings.HasSuffix(host, ".localhost") {
+	if strings.ContainsAny(host, "%[]:") || !strings.Contains(host, ".") || slices.Contains(strings.Split(host, "."), "") ||
+		strings.HasSuffix(host, ".localhost") {
 		return nil, false
 	}
 	if _, err := netip.ParseAddr(host); err == nil {

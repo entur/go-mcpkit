@@ -91,6 +91,8 @@ func TestValidClientID(t *testing.T) {
 		"https://app.localhost/doc",
 		"https://intranet/doc",
 		"https://client.example./doc",
+		"https://.client.example/doc",
+		"https://client..example/doc",
 		"https://client.example/do c",
 		"https://client.example/doc\\x",
 		"https://client.example/doc\x00",

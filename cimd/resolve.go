@@ -172,17 +172,15 @@ func (r *Resolver) fetch(ctx context.Context, host, clientID string) (Document, 
 		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
 	}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{
-		Transport:     transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clientID, http.NoBody)
 	if err != nil {
 		return Document{}, 0, invalid("client_id_grammar")
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgent)
-	resp, err := client.Do(req)
+	// RoundTrip, not a Client: a Client parses Location before any redirect
+	// policy runs, and nothing here follows a redirect.
+	resp, err := transport.RoundTrip(req)
 	if err != nil {
 		return Document{}, 0, classify(err)
 	}
@@ -194,8 +192,12 @@ func (r *Resolver) fetch(ctx context.Context, host, clientID string) (Document, 
 	default:
 		return Document{}, 0, invalid("status")
 	}
-	if enc := strings.TrimSpace(resp.Header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
-		return Document{}, 0, invalid("content_encoding")
+	for _, field := range resp.Header.Values("Content-Encoding") {
+		for enc := range strings.SplitSeq(field, ",") {
+			if enc = strings.TrimSpace(enc); enc != "" && !strings.EqualFold(enc, "identity") {
+				return Document{}, 0, invalid("content_encoding")
+			}
+		}
 	}
 	if mt, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err != nil || mt != "application/json" {
 		return Document{}, 0, invalid("content_type")
@@ -315,9 +317,11 @@ func classify(err error) error {
 }
 
 // freshness is how long a validated document may be reused: the shortest
-// max-age over all Cache-Control lines, less Age, capped at one hour. It is
-// zero with no-store or no-cache, without a max-age, with a max-age or Age
-// that is not a non-negative number, or when no lifetime remains.
+// max-age over all Cache-Control lines (a number in one pair of quotes is
+// accepted), less Age, capped at one hour. It is zero with no-store or
+// no-cache, without a max-age, with a max-age or Age that is not a
+// non-negative number (an empty Age is not an absent one), or when no
+// lifetime remains.
 func freshness(h http.Header) time.Duration {
 	maxAge := int64(-1)
 	for _, line := range h.Values("Cache-Control") {
@@ -327,7 +331,11 @@ func freshness(h http.Header) time.Duration {
 			case "no-store", "no-cache":
 				return 0
 			case "max-age":
-				n, err := strconv.ParseInt(strings.Trim(strings.TrimSpace(value), `"`), 10, 64)
+				value = strings.TrimSpace(value)
+				if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+					value = value[1 : len(value)-1]
+				}
+				n, err := strconv.ParseInt(value, 10, 64)
 				if err != nil || n < 0 {
 					return 0
 				}
@@ -337,8 +345,8 @@ func freshness(h http.Header) time.Duration {
 			}
 		}
 	}
-	if raw := h.Get("Age"); raw != "" && maxAge > 0 {
-		age, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if ages := h.Values("Age"); len(ages) > 0 && maxAge > 0 {
+		age, err := strconv.ParseInt(strings.TrimSpace(ages[0]), 10, 64)
 		if err != nil || age < 0 {
 			return 0
 		}

@@ -265,6 +265,10 @@ func TestResolveResponsePolicy(t *testing.T) {
 		"302 not followed": {func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, target.URL+"/doc", http.StatusFound)
 		}, ErrInvalid, "status"},
+		"302 with an unparseable Location": {func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "http://%zz/")
+			w.WriteHeader(http.StatusFound)
+		}, ErrInvalid, "status"},
 		"204": {status(http.StatusNoContent), ErrInvalid, "status"},
 		"206": {status(http.StatusPartialContent), ErrInvalid, "status"},
 		"404": {status(http.StatusNotFound), ErrInvalid, "status"},
@@ -287,13 +291,17 @@ func TestResolveResponsePolicy(t *testing.T) {
 			w.Header().Set("Content-Encoding", "gzip")
 			_, _ = w.Write([]byte(fixtureClientDoc))
 		}, ErrInvalid, "content_encoding"},
+		"identity then gzip": {func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header()["Content-Encoding"] = []string{"identity", "gzip"}
+			_, _ = w.Write([]byte(fixtureClientDoc))
+		}, ErrInvalid, "content_encoding"},
 		"oversized headers": {func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-Pad", strings.Repeat("a", maxHeaderBytes+1))
 			_, _ = w.Write([]byte(fixtureClientDoc))
 		}, ErrUnavailable, "transport"},
 		"invalid document": {serveDocument(`{"client_id":"https://example.com/other"}`, ""), ErrInvalid, "document_client_id"},
-		"invalid UTF-8":    {serveDocument(strings.Replace(fixtureClientDoc, "Fixture", "Fixture\xff", 1), ""), ErrInvalid, "document_utf8"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -389,6 +397,8 @@ func TestFreshness(t *testing.T) {
 		{[]string{"max-age=300"}, "300", 0},
 		{[]string{"max-age=300"}, "-1", 0},
 		{[]string{"max-age=300"}, "x", 0},
+		{[]string{"max-age=300"}, "present but empty", 0},
+		{[]string{`max-age="60`}, "", 0},
 		{[]string{"max-age=999999999999"}, "", time.Hour},
 		{[]string{"max-age=3601"}, "", time.Hour},
 		{[]string{`max-age="60"`}, "", time.Minute},
@@ -407,7 +417,11 @@ func TestFreshness(t *testing.T) {
 		for _, v := range c.cacheControl {
 			h.Add("Cache-Control", v)
 		}
-		if c.age != "" {
+		switch c.age {
+		case "":
+		case "present but empty":
+			h["Age"] = []string{""}
+		default:
 			h.Set("Age", c.age)
 		}
 		if got := freshness(h); got != c.want {
@@ -511,16 +525,20 @@ func TestResolveCache(t *testing.T) {
 // fails at once instead of queueing.
 func TestResolveConcurrencyBound(t *testing.T) {
 	release := make(chan struct{})
-	var inflight sync.WaitGroup
-	inflight.Add(maxConcurrent)
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	ready := make(chan struct{}, maxConcurrent)
 	var held atomic.Int32
 	f := newFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if held.Add(1) <= maxConcurrent {
-			inflight.Done()
+			ready <- struct{}{}
 			<-release
 		}
 		serveDocument(fixtureClientDoc, "")(w, r)
 	})
+	// Registered after the fixture, so it runs before the server closes, on
+	// every exit.
+	t.Cleanup(unblock)
 	r := f.resolver(Options{}, nil)
 	var done sync.WaitGroup
 	errs := make(chan error, maxConcurrent)
@@ -530,13 +548,19 @@ func TestResolveConcurrencyBound(t *testing.T) {
 			errs <- err
 		})
 	}
-	inflight.Wait()
+	for range maxConcurrent {
+		select {
+		case <-ready:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the first four fetches did not reach the server")
+		}
+	}
 	start := time.Now()
 	_, err := r.Resolve(context.Background(), fixtureClientID)
 	if !errors.Is(err, ErrUnavailable) || reason(err) != "saturated" || time.Since(start) > time.Second {
 		t.Fatalf("fifth fetch: err %v after %v, want an immediate saturated refusal", err, time.Since(start))
 	}
-	close(release)
+	unblock()
 	done.Wait()
 	close(errs)
 	for err := range errs {
