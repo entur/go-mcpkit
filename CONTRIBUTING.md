@@ -32,4 +32,4 @@ Tests never use the network and stay quick.
 
 ## Never auto-merged
 
-Changes under `/output/`, `/httpguard/`, `/retrieved/`, `/mcpkittest/`, `/internal/`, `/enturauth/`, the root `*.go` files, `doc/contract.md`, `/.github/`, the release-please files, `go.mod`, `go.sum` and `CODEOWNERS` need a code owner's review, dependency updates included. A locked default changes only with an ADR in `doc/adr/`, accepted before the code change merges.
+Changes under `/output/`, `/httpguard/`, `/cimd/`, `/retrieved/`, `/mcpkittest/`, `/internal/`, `/enturauth/`, the root `*.go` files, `doc/contract.md`, `/.github/`, the release-please files, `go.mod`, `go.sum` and `CODEOWNERS` need a code owner's review, dependency updates included. A locked default changes only with an ADR in `doc/adr/`, accepted before the code change merges.

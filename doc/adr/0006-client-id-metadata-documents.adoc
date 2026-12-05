@@ -49,6 +49,11 @@ type Document struct{ /* unexported */ }
 // Registered reports whether requested is one of d's redirect URIs.
 func (d Document) Registered(requested string) bool
 
+// Parse validates body as the metadata document of clientID, by the rules of "Document", and returns it. It
+// touches no network and does not check the identifier grammar's fetch rules; Resolve calls it on what it
+// fetched. A host uses it in tests, to stand in for Resolve. An error wraps ErrInvalid, with a fixed reason.
+func Parse(clientID string, body []byte) (Document, error)
+
 // IsClientID reports whether raw selects CIMD: it begins with https:// in any letter case.
 func IsClientID(raw string) bool
 
@@ -77,8 +82,10 @@ func (*Resolver) Resolve(ctx context.Context, clientID string) (Document, error)
 
 The user agent is a fixed, generic string.
 
-Nothing else is exported. The DNS lookup, the dialer, the clock and the TLS roots are private seams, set only by
-this module's own tests; no option or environment variable reaches them.
+Nothing else beyond this block is exported. `Parse` is exported so that a host's sign-in tests can build a
+`Document` without the network; `Resolve` validates every fetched body through it, so the two cannot diverge. The
+DNS lookup, the dialer, the clock and the TLS roots are private seams, set only by this module's own tests; no option
+or environment variable reaches them.
 
 === Identifier
 
