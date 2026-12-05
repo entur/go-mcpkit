@@ -389,43 +389,44 @@ func TestResolveResponsePolicy(t *testing.T) {
 func TestFreshness(t *testing.T) {
 	cases := []struct {
 		cacheControl []string
-		age          string
+		age          []string
 		want         time.Duration
 	}{
-		{[]string{"public, max-age=300"}, "", 300 * time.Second},
-		{[]string{"max-age=300"}, "290", 10 * time.Second},
-		{[]string{"max-age=300"}, "300", 0},
-		{[]string{"max-age=300"}, "-1", 0},
-		{[]string{"max-age=300"}, "x", 0},
-		{[]string{"max-age=300"}, "present but empty", 0},
-		{[]string{`max-age="60`}, "", 0},
-		{[]string{"max-age=999999999999"}, "", time.Hour},
-		{[]string{"max-age=3601"}, "", time.Hour},
-		{[]string{`max-age="60"`}, "", time.Minute},
-		{[]string{"max-age=600", "max-age=60"}, "", time.Minute},
-		{[]string{"no-store,no-cache,max-age=0"}, "", 0},
-		{[]string{"max-age=300, no-cache"}, "", 0},
-		{[]string{"max-age=300", "no-store"}, "", 0},
-		{[]string{"max-age=0"}, "", 0},
-		{[]string{"max-age=-5"}, "", 0},
-		{[]string{"max-age=abc"}, "", 0},
-		{[]string{"public"}, "", 0},
-		{nil, "", 0},
+		{[]string{"public, max-age=300"}, nil, 300 * time.Second},
+		{[]string{"max-age=300"}, []string{"290"}, 10 * time.Second},
+		{[]string{"max-age=300"}, []string{"300"}, 0},
+		{[]string{"max-age=300"}, []string{"-1"}, 0},
+		{[]string{"max-age=300"}, []string{"x"}, 0},
+		{[]string{"max-age=300"}, []string{""}, 0},
+		{[]string{"max-age=60"}, []string{"0", "60"}, 0},
+		{[]string{`max-age="60`}, nil, 0},
+		{[]string{`ext="a, max-age=60"`}, nil, 0},
+		{[]string{`ext="a, max-age=60, b"`}, nil, 0},
+		{[]string{`ext="a, b", max-age=60`}, nil, 0},
+		{[]string{"max-age=999999999999"}, nil, time.Hour},
+		{[]string{"max-age=3601"}, nil, time.Hour},
+		{[]string{`max-age="60"`}, nil, time.Minute},
+		{[]string{`ext="a", max-age=60`}, nil, time.Minute},
+		{[]string{"max-age=600", "max-age=60"}, nil, time.Minute},
+		{[]string{"no-store,no-cache,max-age=0"}, nil, 0},
+		{[]string{"max-age=300, no-cache"}, nil, 0},
+		{[]string{"max-age=300", "no-store"}, nil, 0},
+		{[]string{"max-age=0"}, nil, 0},
+		{[]string{"max-age=-5"}, nil, 0},
+		{[]string{"max-age=abc"}, nil, 0},
+		{[]string{"public"}, nil, 0},
+		{nil, nil, 0},
 	}
 	for _, c := range cases {
 		h := http.Header{}
 		for _, v := range c.cacheControl {
 			h.Add("Cache-Control", v)
 		}
-		switch c.age {
-		case "":
-		case "present but empty":
-			h["Age"] = []string{""}
-		default:
-			h.Set("Age", c.age)
+		if c.age != nil {
+			h["Age"] = c.age
 		}
 		if got := freshness(h); got != c.want {
-			t.Errorf("freshness(%v, Age %q) = %v, want %v", c.cacheControl, c.age, got, c.want)
+			t.Errorf("freshness(%q, Age %q) = %v, want %v", c.cacheControl, c.age, got, c.want)
 		}
 	}
 }

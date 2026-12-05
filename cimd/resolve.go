@@ -320,12 +320,18 @@ func classify(err error) error {
 // max-age over all Cache-Control lines (a number in one pair of quotes is
 // accepted), less Age, capped at one hour. It is zero with no-store or
 // no-cache, without a max-age, with a max-age or Age that is not a
-// non-negative number (an empty Age is not an absent one), or when no
-// lifetime remains.
+// non-negative number (an empty Age is not an absent one), with more than one
+// Age, with a Cache-Control whose quoting is ambiguous, or when no lifetime
+// remains.
 func freshness(h http.Header) time.Duration {
 	maxAge := int64(-1)
 	for _, line := range h.Values("Cache-Control") {
 		for directive := range strings.SplitSeq(line, ",") {
+			// An odd number of quotes means a comma fell inside a quoted
+			// value; the directives cannot be told apart.
+			if strings.Count(directive, `"`)%2 != 0 {
+				return 0
+			}
 			name, value, _ := strings.Cut(strings.TrimSpace(directive), "=")
 			switch strings.ToLower(strings.TrimSpace(name)) {
 			case "no-store", "no-cache":
@@ -347,7 +353,7 @@ func freshness(h http.Header) time.Duration {
 	}
 	if ages := h.Values("Age"); len(ages) > 0 && maxAge > 0 {
 		age, err := strconv.ParseInt(strings.TrimSpace(ages[0]), 10, 64)
-		if err != nil || age < 0 {
+		if err != nil || age < 0 || len(ages) > 1 {
 			return 0
 		}
 		maxAge -= age
