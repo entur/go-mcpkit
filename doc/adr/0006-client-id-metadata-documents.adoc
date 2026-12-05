@@ -147,12 +147,12 @@ One GET per resolution that is not served from the cache.
 === Cache
 
 Only validated documents are cached, per `Resolver`, keyed by the exact ID, at most 64 entries. The lifetime is the
-shortest `max-age` over all `Cache-Control` lines (a quoted number is accepted), less `Age` when it is present, then
-capped at one hour. Nothing is cached with `no-store` or `no-cache`, without a `max-age`, with a `max-age` or `Age`
-that is not a non-negative number, with more than one `Age`, with a `Cache-Control` whose quoting is ambiguous, or
-when no lifetime remains. When the cache is full, expired entries are evicted first, then any entry. Errors are never
-cached, and a stale entry is never served. A document handed out cannot be used to alter the cached one. The cache
-conveys no grant and no history of a client.
+shortest `max-age` over all `Cache-Control` lines, less `Age` when it is present, then capped at one hour. Nothing
+is cached with `no-store` or `no-cache`, without a `max-age`, with a `max-age` or `Age` that is not a non-negative
+number, with more than one `Age`, with a quote anywhere in `Cache-Control` (a quoted value can hide a comma, and the
+resolver has no quoted-string parser), or when no lifetime remains. When the cache is full, expired entries are
+evicted first, then any entry. Errors are never cached, and a stale entry is never served. A document handed out
+cannot be used to alter the cached one. The cache conveys no grant and no history of a client.
 
 === Redirect comparison
 

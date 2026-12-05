@@ -317,31 +317,25 @@ func classify(err error) error {
 }
 
 // freshness is how long a validated document may be reused: the shortest
-// max-age over all Cache-Control lines (a number in one pair of quotes is
-// accepted), less Age, capped at one hour. It is zero with no-store or
-// no-cache, without a max-age, with a max-age or Age that is not a
-// non-negative number (an empty Age is not an absent one), with more than one
-// Age, with a Cache-Control whose quoting is ambiguous, or when no lifetime
-// remains.
+// max-age over all Cache-Control lines, less Age, capped at one hour. It is
+// zero with no-store or no-cache, without a max-age, with a max-age or Age
+// that is not a non-negative number (an empty Age is not an absent one), with
+// more than one Age, with a quote anywhere in Cache-Control (a quoted value
+// can hide a comma, so the directives cannot be told apart without a full
+// parser), or when no lifetime remains.
 func freshness(h http.Header) time.Duration {
 	maxAge := int64(-1)
 	for _, line := range h.Values("Cache-Control") {
+		if strings.Contains(line, `"`) {
+			return 0
+		}
 		for directive := range strings.SplitSeq(line, ",") {
-			// An odd number of quotes means a comma fell inside a quoted
-			// value; the directives cannot be told apart.
-			if strings.Count(directive, `"`)%2 != 0 {
-				return 0
-			}
 			name, value, _ := strings.Cut(strings.TrimSpace(directive), "=")
 			switch strings.ToLower(strings.TrimSpace(name)) {
 			case "no-store", "no-cache":
 				return 0
 			case "max-age":
-				value = strings.TrimSpace(value)
-				if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
-					value = value[1 : len(value)-1]
-				}
-				n, err := strconv.ParseInt(value, 10, 64)
+				n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
 				if err != nil || n < 0 {
 					return 0
 				}
