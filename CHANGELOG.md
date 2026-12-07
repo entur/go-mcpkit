@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/entur/go-mcpkit/compare/v0.8.0...v0.9.0) (2026-12-07)
+
+
+### Features
+
+* **cimd:** add a guarded resolver for Client ID Metadata Documents ([#41](https://github.com/entur/go-mcpkit/issues/41)) ([1808abd](https://github.com/entur/go-mcpkit/commit/1808abdb0d2b0bd6eb23ef0cd74b5c2e60c28909))
+
 ## [0.8.0](https://github.com/entur/go-mcpkit/compare/v0.7.1...v0.8.0) (2026-12-04)
 
 
