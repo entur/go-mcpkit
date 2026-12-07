@@ -103,6 +103,7 @@ The skill tells the agent to locate that version with `go list -mod=readonly -m 
 | `retrieved` | Normalises and bounds externally authored text before it enters a result |
 | `pagepack` | Packs ordered records into size-bounded pages |
 | `httpguard` | The HTTP guards `Handler` composes, for use on their own |
+| `cimd` | Resolves OAuth Client ID Metadata Documents through a guarded fetch and compares redirect URIs ([ADR 0006](doc/adr/0006-client-id-metadata-documents.adoc)) |
 | `enturauth` | OAuth resource server for Entur's Auth0 tenants: RFC 9068 token validation for a `Protected` endpoint, RFC 9728 metadata |
 | `mcpkittest` | Test helpers; import only from `_test.go` files |
 | `mcpkittest/packagetest` | Checks a module's tool package on both descriptor profiles, the way a host serves it (`CheckWrites` for a package with writes, `CheckApprovedWrites` for approval-required writes); import only from `_test.go` files |

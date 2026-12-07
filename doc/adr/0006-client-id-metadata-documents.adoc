@@ -1,0 +1,196 @@
+= 6. A guarded resolver for OAuth Client ID Metadata Documents
+
+Date: 2026-12-05
+
+== Status
+
+Proposed, accepted before the implementation merges. It adds one package, `cimd`. ADR 0001 to 0005 stand unchanged.
+
+== Context
+
+MCP 2026-07-28 prefers OAuth Client ID Metadata Documents (CIMD, draft-ietf-oauth-client-id-metadata-document-00)
+over dynamic client registration: the client uses an HTTPS URL as its `client_id`, and the authorization server
+fetches the JSON document at that URL to learn the client's redirect URIs.
+
+A host that is its own authorization server in front of an identity provider (ADR 0001 describes the resource side)
+therefore makes a request to a host name its caller chooses, on an unauthenticated endpoint. That fetch is a
+server-side request forgery surface, and the document is attacker-controlled input. Two hosts need the same guard.
+Two copies of an address policy drift, so it belongs in the kit.
+
+The design was reached by two independent proposals (one Claude, one Codex) and a critique round. It moves an
+existing, tested implementation from one host into the kit and closes four gaps found in it (marked "new" below).
+
+== Decision
+
+=== Scope
+
+The package resolves a client ID to a validated document and compares redirect URIs. It does not serve an OAuth
+endpoint, choose what a host does with a client, hold state or log.
+
+The host stays responsible for:
+
+* its own redirect policy. The package only narrows it: a host checks the requested redirect URI against its own
+  rules first, and never accepts one because a document lists it;
+* doing every check that needs no network before it calls `Resolve`, because `Resolve` is the only outbound work;
+* binding the client ID it validated to the authorization code it issues;
+* what it shows the user. A CIMD URL is a public identifier: anyone can present it, and a document's loopback
+  redirect is reachable by any local process. The package authenticates no application.
+
+=== API
+
+[source,go]
+----
+package cimd
+
+// Document is a validated metadata document. Its fields are private: a host can only ask whether a redirect URI
+// is registered, and cannot alter a cached document.
+type Document struct{ /* unexported */ }
+
+// Registered reports whether requested is one of d's redirect URIs.
+func (d Document) Registered(requested string) bool
+
+// Parse validates body as the metadata document of clientID, by the rules of "Document", and returns it. It
+// touches no network and does not check the identifier grammar's fetch rules; Resolve calls it on what it
+// fetched. A host uses it in tests, to stand in for Resolve. An error wraps ErrInvalid, with a fixed reason.
+func Parse(clientID string, body []byte) (Document, error)
+
+// IsClientID reports whether raw selects CIMD: it begins with https:// in any letter case.
+func IsClientID(raw string) bool
+
+// ValidClientID reports whether raw passes the identifier grammar. It touches no network.
+func ValidClientID(raw string) bool
+
+var (
+	ErrInvalid     = errors.New("cimd: client metadata document not usable")
+	ErrUnavailable = errors.New("cimd: client metadata document temporarily unavailable")
+)
+
+// Options configure a Resolver. The zero value is valid.
+type Options struct {
+	// DenyHosts are host names a client ID may not use, compared without regard to letter case: a host lists its
+	// own public names. It refuses exactly those names; another public name for the same server is not covered.
+	DenyHosts []string
+}
+
+// New returns a Resolver.
+func New(Options) *Resolver
+
+// Resolve returns the validated document of clientID. An error wraps ErrInvalid or ErrUnavailable (errors.Is);
+// its text names a fixed reason and never the ID, a host name, a body or an upstream error.
+func (*Resolver) Resolve(ctx context.Context, clientID string) (Document, error)
+----
+
+The user agent is a fixed, generic string.
+
+Nothing else beyond this block is exported. `Parse` is exported so that a host's sign-in tests can build a
+`Document` without the network; `Resolve` validates every fetched body through it, so the two cannot diverge. The
+DNS lookup, the dialer, the clock and the TLS roots are private seams, set only by this module's own tests; no option
+or environment variable reaches them.
+
+=== Identifier
+
+A client ID is usable only if it is all of:
+
+* at most 512 bytes of printable ASCII with no space, backslash or `#`;
+* the exact lower-case prefix `https://`. `IsClientID` matches any letter case, so that an upper-case scheme is
+  refused rather than treated as another kind of ID;
+* a URL that parses, hierarchical, with a host and no userinfo;
+* a DNS host name with a dot: no IP literal, no `localhost` or name under `.localhost`, no trailing dot, and no
+  `%`, `[`, `]` or `:` in the host name. Its letter case is kept;
+* no port, or exactly the spelling `:443`. An empty port (`host:`) is refused;
+* a non-empty path other than `/`, in which no segment is `.` or `..` after decoding that segment once.
+
+A query is allowed and kept verbatim. The ID is never normalised: the document must restate it byte for byte.
+
+=== Fetch
+
+One GET per resolution that is not served from the cache.
+
+* **Destination.** The host name is resolved once, as an absolute name, so that no search suffix applies (new).
+  Every resolved address must be a public unicast address, or the whole fetch is refused; only the validated
+  addresses are dialed, so DNS cannot change the destination between the check and the connection. TLS verifies the
+  original host name. Refused: unspecified, loopback, private, link-local, multicast, IPv4-mapped IPv6, shared
+  (100.64.0.0/10), documentation, benchmark, reserved, transition and translation ranges, and anything outside IPv4
+  global unicast or `2000::/3`. The IPv6 documentation prefixes `2001:db8::/32` and `3fff::/20` are refused (new).
+  A name in `DenyHosts` is refused before resolution.
+* **Request.** `Accept: application/json` and the user agent, over TLS 1.2 or later. No proxy, redirect, retry,
+  cookie, credential, compression, HTTP/2 or connection reuse. The request is not instrumented: no trace header,
+  and no client span, since a span would export the URL with its query.
+* **Bounds.** 3 s for the whole resolution. The dialer sets its own 2 s deadline for DNS and connecting, because the
+  transport dials without the request's deadline; it tries IPv4 addresses first and divides the time left among the
+  addresses left, so one dead address cannot use the whole budget. 16 KiB of response headers. A body of at most
+  5 KiB, measured by reading one byte past the limit, so that a valid prefix of a larger body cannot pass. A body
+  whose read is cut by the deadline or by cancellation is discarded, even if the read reports the end.
+  At most four fetches at once per `Resolver`; a fifth fails at once with `ErrUnavailable`, with no queue.
+* **Response.** Only status 200. The media type is parsed and must be `application/json`; parameters such as
+  `charset` are allowed. A `Content-Encoding` other than `identity` is refused.
+* **Errors.** `ErrInvalid`: an identifier outside the grammar, a denied or non-public destination, a certificate
+  that does not verify, a 3xx status, every other status that is neither 200 nor 5xx (204, 206 and 429 included),
+  another media type or encoding, an oversized body and a document that breaks the rules below. `ErrUnavailable`:
+  a 5xx status, a timeout or cancellation, a saturated resolver, a failed lookup or connection, oversized headers
+  and every other transport or read failure.
+
+=== Document
+
+* Valid UTF-8 (new: the JSON decoder replaces invalid bytes instead of refusing them), exactly one JSON object and
+  nothing after it. At its top level no member name is repeated and no letter-case variant of a recognised member
+  occurs; the values of ignored members are not interpreted.
+* `client_id` equal to the resolved ID, byte for byte.
+* `client_name` a non-blank string.
+* `redirect_uris` an array of 1 to 32 non-empty strings.
+* `token_endpoint_auth_method` exactly `none`.
+* No `client_secret` and no `client_secret_expires_at`.
+* `grant_types`, when present, is an array of strings that includes `authorization_code`; `response_types`, when
+  present, is an array of strings that includes `code`. Other entries are ignored.
+* Every other member is ignored and enables nothing. No URL in a document is fetched.
+
+=== Cache
+
+Only validated documents are cached, per `Resolver`, keyed by the exact ID, at most 64 entries. The lifetime is the
+shortest `max-age` over all `Cache-Control` lines, less `Age` when it is present, then capped at one hour. Nothing
+is cached with `no-store` or `no-cache`, without a `max-age`, with a `max-age` or `Age` that is not a non-negative
+number, with more than one `Age`, with a quote anywhere in `Cache-Control` (a quoted value can hide a comma, and the
+resolver has no quoted-string parser), or when no lifetime remains. When the cache is full, expired entries are
+evicted first, then any entry. Errors are never cached, and a stale entry is never served. A document handed out
+cannot be used to alter the cached one. The cache conveys no grant and no history of a client.
+
+=== Redirect comparison
+
+A `requested` that does not parse, or that has userinfo, a `#` or a backslash, is never registered, not even when a
+document lists it verbatim. Otherwise `Registered(requested)` is true when:
+
+* `requested` equals a registered URI exactly; or
+* both are loopback redirect URIs (`http`, host `localhost`, `127.0.0.1` or `[::1]`) that are equal in host
+  spelling (compared without case folding), escaped path, query and the presence of a `?`, and differ at most in
+  port (RFC 8252 §7.3). Either may omit its port.
+
+A loopback URI, on either side and for either kind of match, whose port is present must give a decimal number from
+1 to 65535; an empty port (`host:`) is not an omitted one (new: an out-of-range or empty port no longer matches,
+not even verbatim). `localhost`, `127.0.0.1` and `[::1]` are distinct hosts. The host requires what it needs of the
+actual callback itself, such as an explicit port.
+
+=== Tests
+
+The existing tests move with the code: the identifier grammar, strict document parsing on captured real documents,
+the port-only comparison, cache freshness, the pinned dial under mixed and changing DNS answers, media type, size
+and deadline bounds, the four-fetch bound, a body ending at the deadline, and the address table. Added for the four
+new points and `DenyHosts`. They use local listeners and a private DNS seam, never the network.
+
+== Consequences
+
+* A host gets one reviewed guard for the first request it makes to a caller-chosen host.
+* The bounds are a local policy narrower than the draft. A client whose document is larger, slower, redirected,
+  served on another port or served only over HTTP/2 is refused. Changing a bound is a change to this ADR.
+* A host that enables CIMD makes new sign-ins of CIMD clients depend on the availability of the client publishers'
+  document hosts.
+* `cimd` is a security path: it joins the directories that are never auto-merged (CONTRIBUTING.md, CODEOWNERS).
+* No new dependency.
+
+== Alternatives
+
+* *A copy in each host.* Faster for the second host, and two address policies and two test suites to keep equal.
+* *Exporting the address predicate for other outbound clients.* Not until a second caller is drafted.
+* *Compiled-in documents for known clients.* No fetch and no SSRF surface, but it cannot follow a publisher's change
+  or admit another conforming client, which is the feature.
+* *Following redirects, or HTTP/2.* Each widens what a caller-chosen name can make the server do. Revisit with a
+  client that needs it.
