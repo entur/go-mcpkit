@@ -4,28 +4,24 @@ Date: 2026-11-30
 
 == Status
 
-Accepted. Implemented and shipped in v0.4.0. It supersedes only two promises: that every tool is read-only (ADR 0002, `doc/contract.md`),
-and that `packagetest.Check` covers every package. Everything else in ADR 0001 and ADR 0002 stands: one registration
-core, frozen descriptors, the envelope, `event_id` ownership, host-first failure text, the HTTP guard order and the
-module's ignorance of endpoints, identities and tokens.
+Accepted. Implemented and released in v0.4.0. It supersedes only two promises: that every tool is read-only (ADR 0002,
+`doc/contract.md`), and that `packagetest.Check` covers every package. Everything else in ADR 0001 and ADR 0002 stands:
+one registration core, frozen descriptors, the envelope, `event_id` ownership, host-first failure text, the HTTP guard
+order and the module's ignorance of endpoints, identities and tokens.
 
 == Context
 
-The kit registers read-only tools only. `readOnlyDescriptor` in `tool.go` sets `readOnlyHint: true` on every
-descriptor and refuses a destructive hint, and the wire contract promises that every descriptor is read-only. A
-module now needs to ship a tool that submits a proposal to a review queue: an additive write. A write changes what
-the kit has to guarantee:
+Without this ADR the kit registers read-only tools only, and the wire contract promises that every descriptor is
+read-only. An additive write, such as a tool that submits a proposal to a review queue, changes what the kit has to
+guarantee:
 
 * who may call it, and where it may be served;
 * what the client is told about its effect, truthfully;
 * what a failure means, when the write may already have happened;
 * how retries behave.
 
-MCP tool annotations describe behaviour; they are not authorization, and a client may ignore them. Serving a write
-therefore has to be a deliberate host decision, enforced by the kit, not a property a module can claim.
-
-The design was reached by two independent proposals (one Claude, one Codex), a critique round with concrete failure
-scenarios, and convergence on every point.
+MCP tool annotations describe behaviour; they are not authorization. Serving a write therefore has to be a deliberate
+host decision, enforced by the kit, not a property a module can claim.
 
 == Decision
 
@@ -50,8 +46,7 @@ func AddWriteTool[I, O any](ep *Endpoint, t WriteTool[I, O]) error // direct
 
 * `ReadTool`, `ProjectedTool`, `Read`, `Projected`, `AddReadTool` and `AddProjectedReadTool` keep their read-only
   behaviour exactly. They must not be used for a write.
-* Writes are typed and additive only. There is no projected write (a projected tool's application code runs for
-  invalid input) and no destructive write in this release.
+* Writes are typed and additive only. There is no projected write and no destructive write in this release.
 * Every write registers through the existing prepare/commit core in `tool.go`; only commit calls the SDK's
   `AddTool`.
 * The kit derives the annotations: `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint` from
@@ -84,8 +79,7 @@ type WritePolicy struct {
   atomically: no tool, package marker or `Registered` observation is left behind. No tool is ever omitted or
   downgraded to make a package fit an endpoint.
 * `Admit` sees each tool's final `ReadOnly`, `Idempotent` and effective `OpenWorld`. `Start` and `Completion` carry
-  `ReadOnly`, so a host can audit writes. These flags describe the declaration; they do not prove what a handler
-  does or whether a write committed. `Registered` keeps its signature.
+  `ReadOnly`, so a host can audit writes. These flags report the declaration only. `Registered` keeps its signature.
 * The policy and the new fields are frozen at registration, like every other value the core snapshots.
 
 === Calls
@@ -98,10 +92,9 @@ input runs no handler. A refusal of a packaged write is answered by
 the host summaries, then the effective fallback, never by module text; a direct write's refusal uses its own
 catalog. Reads keep their order.
 
-Authentication says who calls. It does not prove that the caller may submit, nor that a person approved the text a
-model sends. The host enforces entitlement, quotas and, where needed, trusted approval of the exact content before
-anything is persisted. Model arguments and descriptor hints are never approval; the kit supplies no confirmation
-service.
+Authentication identifies the caller only. The host enforces entitlement, quotas and, where needed, trusted approval of
+the exact content before anything is persisted. Model arguments and descriptor hints are never approval; the kit
+supplies no confirmation service.
 
 *Amendment (2026-12-03).* A host-managed `Handle` write on a protected endpoint with a `WritePolicy` and no
 `Approval` may persist a bounded, expiring draft after checking entitlement and staging quotas. The host
@@ -111,23 +104,21 @@ the effect. The host deletes the proposal data on decision, rejects expired draf
 expired proposal data within its retention bound. Staging is an additive write and follows the existing write
 admission, annotation and unknown-outcome rules. ADR 0005's `Prepare` remains free of effects.
 
-=== A failure is not proof that nothing was written
+=== A failure can leave the outcome unknown
 
-A write can commit before a later step fails: the handler returns an error after its sink accepted the record, a
-panic follows the commit, the result cannot be packed, or the response is lost. Therefore:
+A write may have committed when a later step fails. Therefore:
 
 * The kit never retries a write, never rolls one back, and never states that nothing was written.
 * A write tool's fallback and every host override that can answer it must be true for an unknown outcome.
 * `Completion.IsError` is the response's status, not a count of failed writes.
 * The kit offers no operation key, persistence or deduplication. `Idempotent: true` is the module's reviewed
-  guarantee about its sink; the annotation does not implement it. A small result lowers the risk of a packing
-  failure; it does not remove it.
+  guarantee about its sink; the annotation does not implement it.
 
 === Microsoft 365
 
-`ProfileM365` stays a descriptor-compatibility profile with truthful hints. It does not establish that a given
-Copilot integration supports writes or asks the user to confirm them; the host verifies its integration and never
-relabels a write as a read to make it discoverable.
+`ProfileM365` stays a descriptor-compatibility profile with truthful hints. The host verifies, per integration,
+whether writes are supported and confirmed with the user, and never relabels a write as a read to make it
+discoverable.
 
 === Test support
 
@@ -164,16 +155,14 @@ and caller identity for modules.
   form. The release notes list these source changes.
 * A host that serves writes must write an authorizer and decide what approval means for its clients.
 * Failure texts of write tools must say that the outcome may be unknown, which is less tidy than "failed".
-* Module code still runs with the host's privileges (ADR 0002); additive is a reviewed contract, not a sandbox.
+* Additive is a reviewed contract of the module, not enforced by a sandbox (ADR 0002).
 
 == Alternatives
 
-* *A flag on `ReadTool`*, or module-supplied annotations: a read declaration could become a write, or a write could
-  advertise itself as read-only. The effect must come from a separate declaration.
-* *A gate on packages only*: `AddWriteTool` would bypass it. The endpoint policy covers both paths.
-* *Writes on `LocalProcess`*: stdio has no authenticated principal for the authorizer to check, and no consumer
-  needs it. A later ADR can open it with a reviewed process model.
-* *Destructive writes now*: they need their own entitlement and confirmation policy, and no consumer needs them.
+* *A flag on `ReadTool`*, or module-supplied annotations: puts read and write in one declaration.
+* *A gate on packages only*: covers packaged writes only. The endpoint policy covers both paths.
+* *Writes on `LocalProcess`*: stdio carries no authenticated principal. A later ADR can open it with a reviewed process
+  model.
+* *Destructive writes now*: they need their own entitlement and confirmation policy.
 * *A kit-wide idempotency key*: the kit has no durable store, retention policy or principal namespace to honour it.
-* *Letting `packagetest.Check` enable writes when it sees one*: a test would silently turn on the gate it should
-  prove.
+* *Letting `packagetest.Check` enable writes when it sees one*: makes write admission implicit in tests.
