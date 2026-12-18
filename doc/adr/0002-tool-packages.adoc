@@ -11,17 +11,13 @@ source change for unkeyed literals (see Consequences).
 == Context
 
 A server built on this kit can serve tools that another team writes and
-maintains in its own Go module. Before this change a server registered each
-tool itself with `AddReadTool` or `AddProjectedReadTool`, and applied its own
+maintains in its own Go module. Without packages, a server registers each
+tool itself with `AddReadTool` or `AddProjectedReadTool`, and applies its own
 policy per tool in its own code: which failure texts it owns, output budgets,
-which endpoint, a per-call correlation token, and refusing some callers. A
-module that wanted to ship a tool would have to receive the `*Endpoint` and
-register itself. It could then bypass the server's policy, register half of its
-tools when a later one failed, and would have to issue correlation tokens and
-refuse callers without knowing who calls.
-
-The design was reached by two independent proposals (one Claude, one Codex), a
-critique round with concrete failure scenarios, and convergence on every point.
+which endpoint, a per-call correlation token, and refusing some callers. When a
+module ships tools, the host keeps that policy: it owns caller admission and
+token issuance, and each `AddPackage` registers a package on one endpoint all
+or nothing.
 
 == Decision
 
@@ -110,11 +106,8 @@ nothing. A returned error leaves the endpoint's tools, its SDK tool list and the
 . *Prepare each tool* without touching the endpoint: every check the direct
   path makes (descriptor, title, schemas, policy, catalog), plus:
 ** no top-level `event_id` property in the payload schema, whether typed or
-   projected, on both profiles. The check looks at the property map itself.
-   `removeEventID` reports whether the property is required, not whether it
-   exists;
-** no key named `x-mcp-header` anywhere in the frozen input schema. The SDK
-   panics on header annotations it rejects, after earlier tools were added;
+   projected, on both profiles. The check looks at the property map itself;
+** no key named `x-mcp-header` anywhere in the frozen input schema;
 ** on `ProfileM365`, an effective description (the short one if given,
    otherwise the normal one) of at most 1,024 Unicode code points. A short
    description that is given is validated on every profile. Text is refused,
@@ -190,7 +183,8 @@ tools that still mint their own token, for example `Start.Package.Name == ""`.
 * The effective fallback is the host `Fallback` when it is set, otherwise the
   module's. It answers unmatched errors, encoding failures, panics and issuer
   failures.
-* An oversized envelope selects the effective too-large text as today.
+* An oversized envelope selects the effective too-large text, as for a direct
+  tool.
 * Direct tools keep their existing selection.
 
 === Test support
@@ -205,9 +199,9 @@ It serves them through `Handler` over an in-memory `RoundTripper` (no socket).
 * Envelope results, including a projected payload with `isError: true`: it
   validates each one, on both profiles, against the schema the default endpoint
   published, and checks that the text JSON and the structured content are the
-  same envelope, with no suffix. Schema validation uses float64 numbers like
-  JavaScript clients and does not distinguish integers beyond 2^53; the text
-  and structured envelopes are compared separately without that rounding.
+  same envelope, with no suffix. Schema validation reads numbers as float64, as
+  JavaScript clients do; the text and structured envelopes are compared
+  separately and exactly, without that conversion.
 * Literal failures: it requires `isError: true`, one text item and no structured
   content. It requires the exact suffix only when a token was accepted, and
   otherwise the bare literal. The runner's test issuer supplies a token for
@@ -249,35 +243,34 @@ It lives in a subpackage because the root tests import `mcpkittest`.
 
 === Negative
 
-* Module code runs in the host's process with the host's privileges. The kit
-  constrains how tools register and how calls cross the boundary, not what a
-  handler does. The host's review of a module version bump is the admission
-  control.
+* Module code runs in the host's process. The kit governs how tools register
+  and how calls cross the boundary, not what a handler does; the host reviews
+  every module version bump before admitting it.
 * With an issuer set, failure text is no longer only a literal: it may end with
   the token suffix. Clients must not parse the literal. They may extract the
   suffix.
 * New fields on `Options`, `Start` and `Completion` break unkeyed composite
-  literals of those types in any consumer, production builder setup included.
-  Keyed literals keep compiling. This is a v0.x source change, and consuming
-  servers are checked before release.
+  literals of those types in any consumer. Keyed literals keep compiling. This
+  is a v0.x source change, and consuming servers are checked against it before
+  release.
 * A packaged tool whose dynamic payload carries a top-level `event_id` fails at
   run time instead of losing that field.
 
 == Alternatives
 
-* *The module registers itself* (`func(*Endpoint, HostPolicy) error`): it can
-  ignore the policy, register partially or serve early.
-* *An open `Package` interface*: method calls that can change between calls and
-  typed nils, with no gain over a struct snapshotted once.
-* *A loop over `AddReadTool`*: leaves a callable first tool and a fired
-  `Registered` event when a later tool fails.
-* *Host and module catalogs concatenated*: the duplicate check refuses host
-  overrides, and the module's `Key` selector runs before host refusals.
-* *An issuer that must always return a token*: replaces every direct tool's
-  payload token at once and breaks the host's existing joins on those tokens.
+* *The module registers itself* (`func(*Endpoint, HostPolicy) error`): puts
+  policy enforcement and atomic registration in each module.
+* *An open `Package` interface*: its values can change between calls and it
+  admits typed nils; a struct is snapshotted once.
+* *A loop over `AddReadTool`*: not atomic.
+* *Host and module catalogs concatenated*: host summaries could not override a
+  module class, and the module's `Key` selector would run before host refusals.
+* *An issuer that must always return a token*: no per-tool migration; it
+  replaces every direct tool's payload token, and the host's joins on them, at
+  once.
 * *Silently dropping a package payload's `event_id`*: loses a domain identifier
-  with no signal, and an open schema cannot catch it.
+  with no signal, which an open schema does not report.
 * *Error `structuredContent`*: clients validate it against the cached output
   schema even when `isError` is set.
-* *Result `_meta` only*: hosts that withhold `_meta` from the model leave it
-  nothing to cite.
+* *Result `_meta` only*: not visible to the model on hosts that withhold
+  `_meta`.

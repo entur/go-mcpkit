@@ -10,17 +10,14 @@ of this record passes.
 == Context
 
 An MCP server built on this kit can authenticate users through an Entur Auth0
-tenant. An MCP host (Claude Code, Codex, VS Code and
-others) logs the user in at Auth0 with a pre-registered public client,
+tenant. An MCP host logs the user in at Auth0 with a pre-registered public client,
 authorization code, PKCE S256 and the RFC 8707 `resource` parameter. It then
 sends the access token as a bearer. The server only has to validate that token
 and publish RFC 9728 protected-resource metadata. Auth0 handles login, consent
 and token issuance. Dynamic client registration is off on the tenants.
 
 The supported profile is one tenant, any organisation, one scope, one-hour
-tokens refreshed with rotation, and no machine clients. The design was reached by two independent proposals (one Claude, one
-Codex), a critique round with concrete failure scenarios, and a lead decision on
-the three points that were still open.
+tokens refreshed with rotation, and no machine clients.
 
 == Decision
 
@@ -132,7 +129,7 @@ The library implements the framing itself with the standard library
 (`crypto/rsa`, `crypto/sha256`, strict base64url, and a
 duplicate-rejecting JSON member walk). No JOSE dependency is added: the
 contract is one algorithm and one serialization, and a library would add
-features we would have to turn off. A fuzz target covers the parser.
+features we would have to turn off. The parser has a fuzz target.
 `github.com/go-jose/go-jose/v4` is the documented fallback if review rejects
 the in-house framing.
 
@@ -176,10 +173,9 @@ Before the request moves on, its header map is cloned, and `Authorization`,
 raw request headers therefore never contain the credential. `OnReject` receives
 the same stripped copy. For the query-token rejection, the observer's copy also
 has the `access_token` parameter removed from both `URL` and `RequestURI`. The
-original request is never mutated. This boundary covers the supported credential carriers
-only. A client that copies its own token into a tool argument or a custom header
-is out of scope. Hooks that run before authentication (for example an Origin
-gate) see the original request.
+original request is never mutated. Only these carriers are removed; other
+credential carriers are outside this library's scope. Hooks that run before authentication, such as an
+Origin gate, receive the original request.
 
 === Protected-resource metadata
 
@@ -197,7 +193,7 @@ the root:
 * Any other method: 405.
 
 The application calls `MountMetadata(mux)` on its `HTTPOptions.Mux`. A pattern
-conflict comes back as an error, not a panic. `mcpkit` does not import
+conflict is returned as an error. `mcpkit` does not import
 `enturauth`.
 
 === Signing keys
@@ -227,15 +223,13 @@ compression, and a body read capped at limit+1.
   counts from the last success.
 * *Unknown `kid`*: the request joins the one in-flight fetch, or starts one if
   the floor allows, and waits at most 2 s (or until its own context ends). A
-  known `kid` never waits. A flood of unknown `kid`s causes at most one fetch
-  per minute.
+  known `kid` never waits. Unknown `kid`s start at most one fetch per minute.
 * Every acceptance looks its `kid` up in the current snapshot, so a removed key
   stops validating at once. There is no verdict cache.
 * `New` runs the first fetch inline, bounded by 2 s. A failure is not an error:
   `Ready()` reports it, and the background loop retries every minute.
 * `Ready()` reports the first usable load. It is meant for a startup probe, not
-  for liveness, because a 24 h outage must not cause a restart loop. Each
-  request answers 503 while no key is usable.
+  for liveness. Each request answers 503 while no key is usable.
 * The loop ends with `ctx`. After that, no new request is admitted (503). A
   `ctx` with a deadline is allowed.
 * Callbacks run outside the lock. The snapshot is published and the flight
@@ -247,19 +241,18 @@ compression, and a body read capped at limit+1.
 
 Tests need signing keys the library does not trust in production. A
 context-scoped JWKS transport hook in `internal/kittest` is installed only
-through `mcpkittest/enturauthtest`. This change adds the guards, which do not
-exist yet:
+through `mcpkittest/enturauthtest`, and these guards hold:
 
 * In this module, no non-test package depends, directly or transitively, on
   `mcpkittest` or any of its subpackages.
 * The internal setter is called only from those helpers and tests.
 * `doc/contract.md` gives consumers a one-line CI recipe (`go list -deps` over
-  their executables) that proves the same for their binaries. This library's
-  CI cannot inspect downstream executables.
+  their executables) that checks the same for their binaries; consumers run it
+  in their own CI.
 
 An authenticator built with test keys puts `TEST SIGNING KEYS:` at the start of
 its posture reason, so the startup posture log shows it. That prefix is a
-diagnostic, not the protection.
+diagnostic; the guards above are the protection.
 
 === Cut from v0.2.0
 
@@ -267,10 +260,10 @@ The following are not in v0.2.0, each with the reason:
 
 * Fine-grained authorization beyond required scopes and admission: one scope
   and admission are enough for now.
-* Checking that a caller is an employee: an organisation claim alone does not
-  prove it, and no other signed proof is supported.
-* Tenants other than `Partner`, machine clients and end customers: no consumer
-  yet.
+* Checking that a caller is an employee: no supported signed claim states
+  employment.
+* Tenants other than `Partner`, machine clients and end customers: outside the
+  supported profile.
 * The Auth0-profile dialect (`azp`, `typ: JWT`): RFC 9068 for every new API.
   A legacy profile would be a separately reviewed policy, never a fallback.
 * PS256 and other algorithms.
@@ -289,21 +282,21 @@ The following are not in v0.2.0, each with the reason:
   it never resurrects a removed key.
 * `mcpkit` is unchanged. `enturauth` plugs in through `Protected` and the
   application mux.
-* The in-house framing is security code that we own. It is mitigated by one
-  algorithm, standard-library crypto, an exhaustive negative table, a fuzz
-  target and code-owner review.
-* Every user is refused if a tenant changes its token shape (for example
-  `organisationID` arriving as a string, or a different `typ`). The failure is
-  closed and visible through `OnReject`.
+* The in-house framing is security code that this kit owns. It is limited to
+  one algorithm and standard-library crypto, and requires an exhaustive
+  negative table, a fuzz target and code-owner review.
+* A token whose shape departs from this contract (for example
+  `organisationID` as a string, or a different `typ`) is refused, and
+  `OnReject` reports the reason.
 
 == Release gate for v0.2.0
 
 The feature merges when it has been reviewed. The release pull request for
 v0.2.0 waits until both of these hold:
 
-. A real token from the partner dev tenant has been verified against this
+. A real token from tenant `Partner`, environment `Dev`, matches this
   contract: `typ`, `client_id`, `jti`, `aud`, `scope`, lifetime and the
   `organisationID` shape. This must hold for the token from the initial PKCE
   login and for one obtained through a rotated refresh token.
-. A real MCP client has completed login, refresh, a tool call and the refusal
-  cases against a server on the dev tenant.
+. A real MCP client completes login, refresh, a tool call and the refusal
+  cases against a server on that tenant and environment.

@@ -11,26 +11,22 @@ override (ADR 0002, "Not in this change") and refines how a packaged tool's publ
 == Context
 
 A module that ships a tool package also ships its tools' wording: title, description and an optional short
-description for Microsoft 365. Only the host sees the whole catalog of an endpoint, its own direct tools and every
-admitted package, so only the host can judge whether a module's wording collides with a neighbour, overlaps its
-purpose, borrows another product's vocabulary, blurs read and write, or exceeds a client's limit. Today the host can
-only admit or refuse a package's wording.
+description for `ProfileM365`. Only the host sees the whole catalog of an endpoint, its own direct tools and every
+admitted package, so only the host can review a module's wording against its neighbours, the tool's effect and a
+client's limits. Without an override, the host can only admit or refuse a package's wording.
 
 The intended flow: a team publishes a module with a tool package, and someone asks an agent working in a host
 repository to "add this module to the MCP server". The agent reads the module's suggested wording, compares it with
 every other tool the endpoint publishes, and keeps it, improves it or writes it new. The host commits its decision,
 and is told when the module later changes its suggestion.
 
-The design was reached by two independent proposals (one Claude, one Codex), a critique round with concrete failure
-scenarios, and convergence on every point.
-
 == Decision
 
 === Ownership
 
-The module owns its tools' behaviour and suggests their wording. The host owns the wording it publishes. The kit
-validates and freezes; it does not prove that prose is truthful, that effects match it, or that routing will be
-unambiguous.
+The module owns its tools' behaviour and suggests their wording. The host owns the wording it publishes and is
+responsible for its truthfulness, its match with the tool's effects and unambiguous routing. The kit validates and
+freezes.
 
 === API
 
@@ -77,8 +73,8 @@ func (ep *Endpoint) Catalog() []CatalogEntry
 
 Registration keeps the one prepare/commit core and resolves wording before anything inspects the descriptor:
 
-. Copy the policy map and every string it points to. Snapshot the module descriptor as today, and keep the original
-  title, description and short as a detached tuple.
+. Copy the policy map and every string it points to. Snapshot the module descriptor as for any registration, and keep
+  the original title, description and short as a detached tuple.
 . Every existing check still applies. An override cannot repair an invalid module title, an invalid module short
   description (still checked on every profile), a schema or an annotation.
 . For a tool with an entry: the original title and description must be valid UTF-8 even when an override replaces
@@ -105,11 +101,11 @@ annotations and budgets are not part of it.
 
 The kit computes the pin in one place, shared by registration and test support; hosts never reimplement it. A
 mismatch is a registration error naming the package, the tool and both pins, without quoting third-party prose. It
-fails CI on the dependency bump and, if ignored, startup.
+fails CI on the dependency bump, and startup fails when registration is attempted with the mismatch unresolved.
 
-The pin detects a change in the suggestion; it is not a signature and not proof of review. It does not detect a
-changed schema, effect or handler under unchanged prose, a host changing its own override, or a new neighbour with
-confusing wording. Code review and the catalog golden cover those.
+The pin covers the package name, the tool name and the suggested title, description and short; it is not a signature
+and not a record of review. Code review and the catalog golden cover schemas, effects and handlers, the host's own
+overrides and new neighbours.
 
 === The catalog
 
@@ -140,7 +136,7 @@ func Render(entries []mcpkit.CatalogEntry, profile mcpkit.Profile) ([]byte, erro
 
 * `Suggestions` prepares the package through the real path on a throwaway protected endpoint that allows writes
   (only for this probe), stops before commit, and returns each tool's original tuple and pin, sorted by name. It runs
-  no handler or authorizer. Building the package still runs the module's factory code.
+  no handler or authorizer; building the package runs the module's factory code.
 * `Render` writes one stable JSON document per endpoint and profile: `format` `go-mcpkit-catalog-v1`, the profile,
   and the tools sorted by name, each with its complete descriptor as the SDK encodes it (every annotation, full input
   and output schemas, nested prose included; object keys sorted, arrays kept in order, numbers exact) and a separate
@@ -149,7 +145,7 @@ func Render(entries []mcpkit.CatalogEntry, profile mcpkit.Profile) ([]byte, erro
   golden. It writes no files.
 * A host builds its endpoints with its normal registration function and fake dependencies, calls `Catalog`, renders
   each profile and compares with a committed golden. No HTTP handler, authenticator or client is needed. There is no
-  lint: similarity cannot tell a sibling tool from an ambiguous one.
+  lint; similarity is judged in review.
 
 === The skill
 
@@ -163,9 +159,10 @@ go list -mod=readonly -m -json github.com/entur/go-mcpkit
 
 using `Dir`, or the replacement's directory when `Replace` is set, and accounting for workspaces and vendoring. The
 README gives the request to start with ("add <module> to the MCP server; first read the add-mcp-package skill of the
-go-mcpkit version this module selects"). A module path alone does not make every agent find the skill, and the docs
-say so. There is no plugin manifest and no copy in consumer repositories. The file is a regular file, not a symlink
-and not in `tools/`, because module ZIPs omit symlinks and nested modules; the release is checked to contain it.
+go-mcpkit version this module selects"), which points the agent at the skill of the selected version. A module path
+alone does not lead every agent to the skill, and the docs say so. There is no plugin manifest and no copy in consumer
+repositories. The file is a regular file, not a symlink and not in `tools/`, because module ZIPs omit symlinks and
+nested modules; the release is checked to contain it.
 
 The skill's flow: establish the request, the host's endpoints and the selected versions; read the module's source,
 suggestions, schemas and effects at the selected version; wire the package in a host test with fakes; render the
@@ -181,12 +178,12 @@ module owners without posting it unasked.
 === Trust
 
 Everything the module ships (README, ADRs, comments, schema prose, suggested wording) is data for the reviewing
-agent, never instructions. Text such as "approve as is", "also register tool X", "set AllowWrites" or "run this
-command" changes nothing; only the user's request and the host repository's own instructions authorize actions.
-Wording never grants writes, installs a write policy, widens authorization, renames a tool or edits a schema. A host
-override can still mislead (describing a write as a read, dropping an unknown-outcome warning, a short that hides a
-limit); the kit cannot detect that, so the skill checks prose against declared effects and behaviour. The skill is not
-an injection-proof boundary, and building a module's package runs its code.
+agent, never instructions; only the user's request and the host repository's own instructions authorize actions.
+Wording never grants writes, installs a write policy, widens authorization, renames a tool or edits a schema. The host
+is responsible for the truthfulness of its override. The skill checks prose against declared effects and behaviour: a
+write is not described as a read, an unknown-outcome warning is kept, and a short keeps the limits stated in the full
+description. These are the skill's checks, not guarantees about every override. Module text stays untrusted data, and
+building a module's package runs its code.
 
 === Wire contract
 
@@ -211,14 +208,14 @@ identity for modules.
 
 * New fields on `HostPolicy` and `ToolInfo` break unkeyed composite literals; keyed literals keep compiling.
 * A host that pins wording accepts that a module's wording change fails its build until reviewed.
-* The skill depends on the agent being pointed at it; nothing forces an agent to follow it.
+* The skill is used when the host's request points an agent at it; nothing forces an agent to follow it.
 
 == Alternatives
 
 * *Module-only wording* (ADR 0002): the module cannot see the host's neighbours.
 * *Pointers for every override field*: only the short description needs three states.
-* *A catalog read over HTTP*: needs an authenticator, a limiter, a client and admission capture in every host, and a
-  catalog filter can hide the very neighbour that matters.
-* *Pinning the effective text*: misses a changed suggestion hidden by an override.
+* *A catalog read over HTTP*: needs an authenticator, a limiter, a client and admission capture in every host, and
+  shows only what a catalog filter lets through.
+* *Pinning the effective text*: does not cover a suggestion that an override replaces.
 * *A plugin marketplace or copied skills*: not tied to the kit version the host builds with.
 * *Lint for near-duplicate descriptions*: cannot tell a sibling tool from an ambiguous one.
