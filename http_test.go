@@ -90,9 +90,13 @@ func TestHandlerComposition(t *testing.T) {
 		return func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				trace = append(trace, s)
-				// The route context is innermost: no hook or guard sees it.
+				// The route and the request record are innermost: no hook or
+				// guard sees them.
 				if _, ok := routeFrom(r.Context()); ok {
 					trace = append(trace, "route visible to "+s)
+				}
+				if r.Context().Value(requestRecordKey{}) != nil {
+					trace = append(trace, "record visible to "+s)
 				}
 				if r.URL.Path == "/boom" {
 					panic("boom")
@@ -116,7 +120,8 @@ func TestHandlerComposition(t *testing.T) {
 			note("auth")(next).ServeHTTP(w, r)
 		})
 	}
-	b := New(Options{})
+	var requests []RequestSummary
+	b := New(Options{Observer: Observer{Request: func(_ context.Context, s RequestSummary) { requests = append(requests, s) }}})
 	var routes []Route
 	for _, r := range []struct {
 		path   string
@@ -187,6 +192,11 @@ func TestHandlerComposition(t *testing.T) {
 	if panics != 1 || limited != 1 {
 		t.Errorf("panics %d, rate-limited %d; want 1 and 1", panics, limited)
 	}
+	// Only the three admitted initialize calls are reported, not the
+	// rate-limited one or the body over the cap.
+	if len(requests) != 3 || slices.ContainsFunc(requests, func(s RequestSummary) bool { return s.Method != "initialize" || s.Outcome != "result" }) {
+		t.Errorf("requests %+v, want three initialize results", requests)
+	}
 
 	opts.Mux, opts.Routes, opts.MetricsPublic = nil, nil, "debugging"
 	if h, err = b.Handler(opts); err != nil {
@@ -194,5 +204,84 @@ func TestHandlerComposition(t *testing.T) {
 	}
 	if rec := do("GET", "/metrics", "", peer); rec.Code != 200 || rec.Body.String() != "metrics" || !slices.Equal(trace, []string{"mux"}) {
 		t.Errorf("public /metrics: %d %q", rec.Code, rec.Body)
+	}
+}
+
+// TestRequestObserver drives single calls through Handler and checks the one
+// request event each gives, or that it gives none.
+func TestRequestObserver(t *testing.T) {
+	type hookKey struct{}
+	type event struct {
+		RequestSummary
+		route string
+		hook  any
+	}
+	var events []event
+	b := New(Options{Observer: Observer{Request: func(ctx context.Context, s RequestSummary) {
+		route, _ := routeFrom(ctx)
+		events = append(events, event{s, route, ctx.Value(hookKey{})})
+	}}})
+	ep, err := b.Endpoint("ep", EndpointOptions{Implementation: mcp.Implementation{Name: "ep"}, Access: PublicReadOnly("open data"), Instructions: instructions(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := AddReadTool(ep, echo(new(int))); err != nil {
+		t.Fatal(err)
+	}
+	if err := ep.UseCatalogFilter(CatalogFilter{Visible: func(context.Context, string) bool { return true }, CursorError: "c", IncompletePageError: "p"}); err != nil {
+		t.Fatal(err)
+	}
+	refuse := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Refuse") != "" {
+				http.Error(w, "refused", http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), hookKey{}, "hook")))
+		})
+	}
+	h, err := b.Handler(HTTPOptions{Routes: []Route{{Path: "/mcp", Endpoint: ep, AfterLimit: refuse}}, BodyBytes: 1 << 16, WriteDeadline: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, body     string
+		refused        bool
+		method, result string // "" for no event
+	}{
+		{"tools/list", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, false, "tools/list", "result"},
+		{"tool result", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"a"}}}`, false, "tools/call", "result"},
+		{"tool failure text", `{"jsonrpc":"2.0","id":"x","method":"tools/call","params":{"name":"echo","arguments":{"text":"fail:gone"}}}`, false, "tools/call", "result"},
+		{"unknown tool", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nope","arguments":{}}}`, false, "tools/call", "-32602"},
+		{"filter refuses a cursor", `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":"c"}}`, false, "tools/list", "-32602"},
+		{"params that do not decode", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":1}}`, false, "tools/call", "undispatched"},
+		{"unknown method", `{"jsonrpc":"2.0","id":1,"method":"Tools/List"}`, false, "unknown", "undispatched"},
+		{"notification", `{"jsonrpc":"2.0","method":"notifications/initialized"}`, false, "", ""},
+		{"malformed body", `{"jsonrpc":"2.0","id":1,`, false, "", ""},
+		{"refused by a hook", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, true, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events = nil
+			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			if tc.refused {
+				req.Header.Set("X-Refuse", "1")
+			}
+			h.ServeHTTP(httptest.NewRecorder(), req)
+			if tc.method == "" {
+				if len(events) != 0 {
+					t.Errorf("events %+v, want none", events)
+				}
+				return
+			}
+			if len(events) != 1 {
+				t.Fatalf("events %+v, want one", events)
+			}
+			e := events[0]
+			if e.Endpoint != "ep" || e.Method != tc.method || e.Outcome != tc.result || e.Duration < 0 || e.route != "/mcp" || e.hook != "hook" {
+				t.Errorf("event %+v, want ep %s %s from /mcp with the hook's value", e, tc.method, tc.result)
+			}
+		})
 	}
 }

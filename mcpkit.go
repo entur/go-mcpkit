@@ -46,8 +46,8 @@ var errSealed = errors.New("mcpkit: the builder is serving; registration is clos
 
 // Options configure a Builder.
 type Options struct {
-	// Observer receives tool events for every endpoint. Its zero value
-	// observes nothing.
+	// Observer receives tool and request events for every endpoint. Its
+	// zero value observes nothing.
 	Observer Observer
 	// EventID, when set, issues each call's correlation token, for direct
 	// and packaged tools alike. It runs inside the call's recovered boundary,
@@ -280,6 +280,10 @@ func (b *Builder) seal() error {
 			if err := ep.install(); err != nil {
 				b.sealErr = fmt.Errorf("mcpkit: endpoint %q: %w", ep.name, err)
 				return
+			}
+			// Added last, so outermost (ADR 0009).
+			if b.observer.Request != nil {
+				ep.server.AddReceivingMiddleware(ep.observeRequests)
 			}
 		}
 	})

@@ -335,6 +335,77 @@ func TestFailuresText(t *testing.T) {
 	}
 }
 
+// TestRequestObserverInMemory: without an HTTP record, dispatched calls are
+// reported from dispatch entry, once each.
+func TestRequestObserverInMemory(t *testing.T) {
+	// Whatever the client's opening handshake sends, nothing is
+	// undispatched.
+	var calls []string
+	b := New(Options{Observer: Observer{Request: func(_ context.Context, s RequestSummary) {
+		if s.Duration < 0 || s.Outcome == "undispatched" {
+			t.Errorf("event %+v", s)
+		}
+		if s.Method == "tools/call" {
+			calls = append(calls, s.Endpoint+" "+s.Outcome)
+		}
+	}}})
+	ep := endpoint(t, b, ProfileDefault, nil)
+	if err := AddReadTool(ep, echo(new(int))); err != nil {
+		t.Fatal(err)
+	}
+	cs := connect(t, ep)
+	call(t, cs, "echo", in{Text: "a"})
+	if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "nope"}); err == nil {
+		t.Error("unknown tool answered")
+	}
+	// The two calls are reported once each, in order.
+	if want := []string{ep.name + " result", ep.name + " -32602"}; !slices.Equal(calls, want) {
+		t.Errorf("tools/call events %q, want %q", calls, want)
+	}
+}
+
+// TestRequestLabels pins the bounded labels: exact method names, and no
+// error code reported raw.
+func TestRequestLabels(t *testing.T) {
+	for _, m := range []string{"initialize", "ping", "server/discover", "tools/list", "tools/call", "prompts/list", "prompts/get",
+		"resources/list", "resources/templates/list", "resources/read", "resources/subscribe", "resources/unsubscribe",
+		"completion/complete", "logging/setLevel", "subscriptions/listen"} {
+		if got := requestMethod(m); got != m {
+			t.Errorf("method %q: %q", m, got)
+		}
+	}
+	for _, m := range []string{"Tools/List", "", "tasks/get"} {
+		if got := requestMethod(m); got != "unknown" {
+			t.Errorf("method %q: %q, want unknown", m, got)
+		}
+	}
+	code := func(c int64) error { return &jsonrpc.Error{Code: c, Message: "m"} }
+	for _, tc := range []struct {
+		name string
+		res  mcp.Result
+		err  error
+		want string
+	}{
+		{"neither", nil, nil, "-32603"},
+		{"result", &mcp.ListToolsResult{}, nil, "result"},
+		{"typed nil result beside -32602", (*mcp.CallToolResult)(nil), code(-32602), "-32602"},
+		{"wrapped -32602", nil, fmt.Errorf("listen: %w", code(-32602)), "-32602"},
+		{"-32700", nil, code(-32700), "-32700"},
+		{"-32600", nil, code(-32600), "-32600"},
+		{"-32601", nil, code(-32601), "-32601"},
+		{"-32602", nil, code(-32602), "-32602"},
+		{"-32603", nil, code(-32603), "-32603"},
+		{"code 0", nil, code(0), "other_error"},
+		{"large code", nil, code(98765432101234), "other_error"},
+		{"uncoded", nil, errors.New("x"), "-32603"},
+		{"typed nil wire error", nil, fmt.Errorf("x: %w", (*jsonrpc.Error)(nil)), "-32603"},
+	} {
+		if got := requestOutcome(tc.res, tc.err); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 // TestReadToolBoundary drives the typed front end over every outcome and
 // counts the observer's events: one start before the handler, exactly one
 // completion, a pack failure only where packing failed, and never a value

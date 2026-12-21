@@ -1,0 +1,199 @@
+= 9. Observing protocol requests
+
+Date: 2026-12-21
+
+== Status
+
+Proposed, accepted before the implementation merges. It adds one optional observer callback, `Observer.Request`.
+Every rule of ADR 0001 to 0008 stands. With the callback nil, the kit installs nothing new and nothing changes on
+the wire or in the guard chain.
+
+== Context
+
+`Observer` sees tool calls only: `Started`, `Completed`, `PackFailed`, `Recovered`, plus `Registered`. Everything
+else an endpoint answers stays invisible to the host, so it cannot measure:
+
+* catalog and content methods (`tools/list`, `prompts/get`, `resources/read` and the others);
+* calls that name a tool the endpoint does not serve (`-32602`);
+* calls the SDK refuses before a handler runs: an unknown method, params that do not decode, protocol headers or
+  metadata that do not match.
+
+A host can count HTTP requests in `AfterLimit`, but it cannot tell their methods or outcomes apart: the kit never
+exposes the SDK server, and its transport options are locked (`http.go`).
+
+go-sdk v1.9.0 offers three hooks, and none of them alone answers the question:
+
+* `StreamableHTTPOptions.OnRequestSummary` (S) runs for one decoded HTTP message, before validation. It carries an
+  unvalidated method and the ID, but no outcome and no duration. It skips batches and does not run on stdio.
+* Receiving middleware (M) sees every dispatched call and its result or error, on both transports. It misses calls
+  the SDK refuses before dispatch: the transport's method check (`streamable.go`), protocol header and version
+  checks, and params decoding (`shared.go` `handleReceive`).
+* An HTTP layer around the transport (H) sees the request end, but not its method.
+
+Wrapping the `ResponseWriter` to read the HTTP status, the byte counts or an error code from the body was rejected.
+Go's `http.MaxBytesReader` checks a private interface on the writer without unwrapping it. With a wrapper, the SDK's
+413 lost `Connection: close` on HTTP/1.1. Reading the code would also tie the kit to the SDK's JSON and SSE framing.
+
+== Decision
+
+=== API
+
+[source,go]
+----
+// Observer gains:
+
+	// Request fires once for each incoming JSON-RPC call (a request with an
+	// ID), tools/call included, whose dispatch returns, on HTTP or stdio, and
+	// once for a single HTTP call the SDK summarised, if the transport returns
+	// normally without dispatching it. It runs on the dispatch or the HTTP
+	// goroutine.
+	Request func(context.Context, RequestSummary)
+
+// RequestSummary describes one incoming call. It reports what dispatch
+// returned, never what was delivered, and never carries the request ID,
+// params, a tool name, an error message or a result.
+type RequestSummary struct {
+	// Endpoint names the endpoint.
+	Endpoint string
+	// Method is one of the call methods the kit serves, or "unknown".
+	Method string
+	// Outcome is "result", "undispatched", one of the JSON-RPC error codes
+	// "-32700", "-32600", "-32601", "-32602" or "-32603", or "other_error".
+	Outcome string
+	// Duration runs from the SDK's summary of a single HTTP call, or from
+	// dispatch entry otherwise, to dispatch return or, for an undispatched
+	// call, the transport's return.
+	Duration time.Duration
+}
+----
+
+`Endpoint` is the configured endpoint name, and `Method` and `Outcome` are bounded and set by the server. A host can use
+all three as metric labels as they are: the 15 call methods plus `unknown` and the eight outcomes give at most 16 × 8
+combinations per endpoint.
+
+=== Method
+
+`Method` is one of `initialize`, `ping`, `server/discover`, `tools/list`, `tools/call`, `prompts/list`,
+`prompts/get`, `resources/list`, `resources/templates/list`, `resources/read`, `resources/subscribe`,
+`resources/unsubscribe`, `completion/complete`, `logging/setLevel` and `subscriptions/listen`. Every other spelling
+is `unknown`, including a method the SDK adds later. The match is exact and case-sensitive. Client text never
+reaches the summary.
+
+=== Outcome
+
+The error is classified first, because the SDK returns a typed nil result beside an error (an unknown tool does):
+
+* A non-nil error: `errors.As` finds a `*jsonrpc.Error` in its chain. One of the five standard codes is reported as
+  its decimal string. Any other code, `0` included, is `other_error`. Codes are not reported raw: through the
+  SDK's multi-round-trip loop, a peer's reply can carry its own error code out of dispatch. An error without a code
+  is `-32603`, as the SDK answers it by default.
+* A nil error: a nil result is `-32603`, and any other result is `result`. A tool call answered with
+  `isError: true`, an approval challenge and a failure text are all results, because the tool boundary answers each
+  of them as a result. `Completed` describes them.
+* `undispatched`: a single HTTP call the SDK summarised ended without entering dispatch, because the SDK refused it or
+  the client cancelled it before it was admitted. No response or error code is implied (see Context).
+
+A dispatched `tools/call` answers `-32602` only when the tool lookup fails. That covers an unregistered name and a
+missing or empty one. A name that does not decode never reaches dispatch.
+
+=== Sources and ownership
+
+Each call has exactly one emitter.
+
+. *M*, the receiving middleware, is installed once per endpoint when the builder seals, after the endpoint's content
+  is installed. It is therefore the outermost middleware. It encloses the catalog filter, content middleware and the
+  SDK's multi-round-trip loop, so an internal retry still gives one event, and a refusal by the filter or by content
+  middleware counts as dispatched. A request without a valid ID, such as a notification, passes through M: it
+  calls `next` once and returns its pair unchanged, with no event and no claim. For a call, M calls `next` once,
+  emits after it returns normally, and returns the pair unchanged.
+. *S*, `OnRequestSummary`, is set on the locked transport options. For one call with a valid ID, it stores the
+  start time and the normalised method in a private per-request record. It never emits.
+. *H* is installed innermost on each MCP route, between `withRoute` and the transport. It puts a fresh record in
+  the request context. After the transport returns normally, it emits `undispatched` if a call is still pending.
+
+M takes the pending call from the record before it calls `next`, so H emits only for a call that never reached M.
+The take is atomic. The SDK's stateless handler closes the session before `ServeHTTP` returns, and that waits for
+accepted work to finish. So a dispatched call has already taken its record when H reads it, a call that outlives a
+client disconnect included. A batch has no summary, so each member that reaches M is counted there.
+
+=== Context
+
+H receives the routed HTTP request context. M receives the SDK's call context, which over HTTP carries the same
+values. Both carry the configured route and every value a guard or hook passed downstream in the request, such as
+the principal. On stdio, the SDK derives the call context from the one given to `RunStdio`, with its own
+cancellation. Only the summary excludes client text. Context values a host added and a cancellation cause a peer
+chose can hold it, so a host keeps the context out of labels and logs.
+
+=== Stdio
+
+Stdio has no S and no H. Calls that reach dispatch are reported as on HTTP, and calls the SDK refuses before
+dispatch produce no event there. No `Connection` wrapper is added: wrapping the SDK's connection would lose private
+session hooks it relies on.
+
+=== What is not reported
+
+* Notifications, client responses and a batch as a whole.
+* Requests a guard refused (authentication, the rate limit, a hook), and bodies that never decoded into one call
+  (malformed JSON, a body over the cap). The guards already have their own hooks.
+* Calls refused before dispatch without a summary: on stdio, in a batch, or before the SDK summarises a single
+  HTTP call.
+* The request ID, HTTP status, body sizes and the error code of an undispatched call.
+* Final delivery. The SDK encodes and writes the answer after M returns, and that can still fail.
+
+=== Failure behaviour
+
+A panic in `Request` from M escapes on an SDK goroutine, outside HTTP recovery, and ends the process, as the other
+per-call observers do. The fallback from H runs on the HTTP goroutine inside recovery. A panic there answers the
+fixed 500 if nothing was written, and can append error text to a response already written. The callback must not
+panic. A dispatch that never returns gives no event.
+
+=== Contract
+
+`doc/contract.md` changes in the same pull request:
+
+* "Observer": the `request` event as above. Observers run on the call's goroutine or, for an undispatched HTTP
+  call, on the request's.
+* "HTTP guard chain", step 1: request-time callbacks run on the SDK's goroutines outside recovery, except the
+  `request` fallback, which runs on the HTTP goroutine inside it. `request` from dispatch joins the observers whose
+  panic ends the process. Step 4: request observation runs directly before the transport. It refuses nothing and
+  changes neither the writer nor the body.
+
+=== Tests
+
+The tests pin:
+
+* one event per call for each outcome class over HTTP: a result, a filter refusal, an unknown tool, an unknown
+  method, params that do not decode;
+* the fallback emitting only for a call that dispatch never claimed;
+* no event for a guard refusal, a notification or a malformed body;
+* the routed context reaching both emitters;
+* a dispatched call without HTTP (the in-memory transport, the path stdio takes);
+* the bounded labels.
+
+`TestHandlerComposition` keeps its trace, and confirms the record is invisible to every hook. The race detector
+covers the record.
+
+== Consequences
+
+* A host can count requests by endpoint, method and outcome, time them, and count failed tool lookups, without
+  seeing any client text.
+* Pre-dispatch refusals share one bucket per method. The summary cannot tell a header mismatch from params that
+  did not decode, and the SDK does not guarantee a log entry for either.
+* The method list and the ownership rule depend on go-sdk v1.9.0: the transport's summary order, outermost
+  middleware, and the session drain before `ServeHTTP` returns. Recheck them on every SDK upgrade. A method the SDK
+  adds is reported as `unknown` until the list grows.
+* The 15 methods, `unknown` and the 8 outcomes are part of the observer contract. Changing either is a change to this ADR.
+
+== Alternatives
+
+* *`OnRequestSummary` only.* It has no outcome and no duration, and it carries an unvalidated method.
+* *Middleware only.* It misses every pre-dispatch refusal the issue names.
+* *A writer wrapper* to report the HTTP status, byte counts or the undispatched code. It breaks the SDK's 413
+  connection close and depends on SDK framing. A host already counts HTTP traffic in its own middleware.
+* *A raw `Code int64`.* A code of 0 would collide with a result, and a peer can choose the code.
+* *An `UnknownTool` flag.* `tools/call` with `-32602` already means a failed lookup. A flag would only separate a
+  missing or empty name from an unregistered one.
+* *Excluding `tools/call`.* One rule for every call is simpler. The request series and the tool series answer
+  different questions, so nothing is counted twice within either.
+* *Exposing the request ID.* The client chooses it and it is unbounded. The request event supplies no correlation
+  ID. An issued and accepted `Completion.EventID` can correlate tool work.
