@@ -4,8 +4,7 @@ Date: 2026-12-18
 
 == Status
 
-Proposed, accepted before the implementation merges. It adds the server side of the MCP tasks extension for read
-tools:
+Accepted. It adds the server side of the MCP tasks extension for read tools:
 
 * a task answer, a second exception to the final result envelope beside ADR 0005's `input_required` control result;
 * the methods `tasks/get`, `tasks/cancel` and `tasks/update`;
@@ -197,8 +196,9 @@ On a configured HTTP route, answer dispatched `tasks/get`, `tasks/cancel` and `t
   `{"extensions":{"io.modelcontextprotocol/tasks":{}}}`.
 . `params.taskId` absent or not a string: `-32602` with the fixed message `Task not found`. The kit reads `taskId` as
   raw JSON, so no value fails decoding.
-. An `Mcp-Name` header that is not exactly one value equal to `params.taskId`: `-32020`. The HTTP status follows the
-  SDK's mapping of that code.
+. An `Mcp-Name` header that is not exactly one value equal to `params.taskId`: `-32020`, with HTTP status 400. The
+  value is compared after decoding a `=?base64?…?=` value as for other MCP headers; a value that does not decode does
+  not match.
 . On a `Protected` endpoint, `Principal` failing or returning no valid identity; a handle that does not open under the
   endpoint's keys and binding; an expired handle; or a handle that names a tool not eligible on this endpoint:
   `-32602` with the fixed message `Task not found`. Every such case answers the same.
@@ -217,7 +217,7 @@ On a configured HTTP route, answer dispatched `tasks/get`, `tasks/cancel` and `t
     result did not pack; otherwise `completed`, with this run's packed result inline.
 
   The answer carries `resultType: "complete"`, the handle as `taskId`, `createdAt` from the handle, `lastUpdatedAt`
-  as the time of this run, `ttlMs` and `pollIntervalMs`.
+  as the later of this run's time and `createdAt`, `ttlMs` and `pollIntervalMs`.
 
 The inline result is the packed `CallToolResult`: `content`, `structuredContent` and `isError` as present, with no
 `resultType` or `_meta` of its own. A later poll that obtains an observation of a completed job answers `completed`
