@@ -338,12 +338,16 @@ func TestFailuresText(t *testing.T) {
 // TestRequestObserverInMemory: without an HTTP record, dispatched calls are
 // reported from dispatch entry, once each.
 func TestRequestObserverInMemory(t *testing.T) {
-	var got []string
+	// Whatever the client's opening handshake sends, nothing is
+	// undispatched.
+	var calls []string
 	b := New(Options{Observer: Observer{Request: func(_ context.Context, s RequestSummary) {
-		if s.Duration < 0 {
-			t.Errorf("duration %v", s.Duration)
+		if s.Duration < 0 || s.Outcome == "undispatched" {
+			t.Errorf("event %+v", s)
 		}
-		got = append(got, s.Endpoint+" "+s.Method+" "+s.Outcome)
+		if s.Method == "tools/call" {
+			calls = append(calls, s.Endpoint+" "+s.Outcome)
+		}
 	}}})
 	ep := endpoint(t, b, ProfileDefault, nil)
 	if err := AddReadTool(ep, echo(new(int))); err != nil {
@@ -354,18 +358,8 @@ func TestRequestObserverInMemory(t *testing.T) {
 	if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "nope"}); err == nil {
 		t.Error("unknown tool answered")
 	}
-	// Whatever the client's opening handshake sends, nothing is undispatched
-	// and the two calls are reported once each, in order.
-	var calls []string
-	for _, e := range got {
-		if strings.HasSuffix(e, " undispatched") {
-			t.Errorf("event %q", e)
-		}
-		if strings.Contains(e, " tools/call ") {
-			calls = append(calls, e)
-		}
-	}
-	if want := []string{ep.name + " tools/call result", ep.name + " tools/call -32602"}; !slices.Equal(calls, want) {
+	// The two calls are reported once each, in order.
+	if want := []string{ep.name + " result", ep.name + " -32602"}; !slices.Equal(calls, want) {
 		t.Errorf("tools/call events %q, want %q", calls, want)
 	}
 }
