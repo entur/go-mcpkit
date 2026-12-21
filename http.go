@@ -51,13 +51,13 @@ type HTTPOptions struct {
 	// bucket per subject across routes. Required with a Protected route.
 	Limiter *httpguard.SubjectLimiter
 	Subject httpguard.SubjectKey
-	// BodyBytes caps each MCP request body as received, before
-	// authentication, and WriteDeadline replaces the server's write timeout
-	// on MCP routes; both are required. The body the hooks pass on to the
-	// transport is capped again at go-sdk's 4 MiB. A route to an endpoint
-	// with a task tool needs a cap of at least 8 KiB. Set the deadline above
-	// the platform's request timeout.
-	BodyBytes     int64
+	// BodyBytes caps the MCP request body after BeforeMux and BeforeGuards
+	// and before authentication. The transport applies go-sdk's 4 MiB cap
+	// to the body passed on by AfterLimit. BodyBytes must be positive and
+	// at least 8 KiB on routes to endpoints with a task tool.
+	BodyBytes int64
+	// WriteDeadline replaces the server's write timeout on MCP routes.
+	// It is required. Set it above the platform's request timeout.
 	WriteDeadline time.Duration
 	// Guard observations; each may be nil.
 	OnPanic               func(r *http.Request, panicValue any, stack []byte)

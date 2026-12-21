@@ -263,6 +263,10 @@ func TestOversizedBody(t *testing.T) {
 		{"none", open, nil},
 		{"BeforeMux", open, func(o *HTTPOptions) { o.BeforeMux = wrap }},
 		{"BeforeGuards", open, func(o *HTTPOptions) { o.Routes[0].BeforeGuards = wrap }},
+		{"BeforeMux+BeforeGuards", open, func(o *HTTPOptions) {
+			o.BeforeMux = wrap
+			o.Routes[0].BeforeGuards = wrap
+		}},
 		{"Protected", Protected(wrap, "staff"), nil},
 		{"AfterLimit", open, func(o *HTTPOptions) { o.Routes[0].AfterLimit = wrap }},
 	} {
