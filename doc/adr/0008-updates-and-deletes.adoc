@@ -4,7 +4,7 @@ Date: 2026-12-21
 
 == Status
 
-Proposed. Accept before merging an implementation. This extends link:0003-write-tools.adoc[ADR 0003] with two
+Accepted. This extends link:0003-write-tools.adoc[ADR 0003] with two
 opt-in write effects. Both require the approval flow in link:0005-write-approval.adoc[ADR 0005]. Existing writes
 keep their behaviour.
 
