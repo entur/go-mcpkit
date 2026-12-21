@@ -1,4 +1,4 @@
-# Monthly, with a 7-day cooldown for version updates (security updates are
+# Weekly, with a 7-day cooldown for version updates (security updates are
 # not delayed). Minor and patch updates are grouped; major updates arrive as
 # individual PRs, except the MCP Go SDK, which always has its own group.
 # The commit prefixes never trigger a release.
@@ -7,7 +7,7 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: monthly
+      interval: weekly
     cooldown:
       default-days: 7
     commit-message:
@@ -24,7 +24,7 @@ updates:
   - package-ecosystem: gomod
     directories: ["/", "/tools"] # "/" is the library module; "/tools" holds dev tools only
     schedule:
-      interval: monthly
+      interval: weekly
     cooldown:
       default-days: 7
     commit-message:

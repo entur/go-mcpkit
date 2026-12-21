@@ -18,7 +18,7 @@ Operations, CI and release material for the people who run this repository. User
 - `permissions: {}` at the top of every workflow, job-level grants, `persist-credentials: false`, no caches, no secrets, no `pull_request_target`, `GOTOOLCHAIN: local`.
 - CodeQL runs once per release, not on every pull request: the release-please pull request runs a local job (`go` manual build, `actions`); the release commit on `main`, and a manual run from `main`, use the shared workflow, granted exactly the permission union its jobs declare at the pinned SHA (re-check on every bump). CodeQL is therefore not a required check. The shared workflow's scanner reads an allowlist from the checked-out tree and can dismiss alerts, so it must not run on pull requests; do not add that allowlist file.
 - `govulncheck` and `modhash` are `tool` dependencies of the nested `tools/` module, never of the library. golangci-lint runs at an exact version (`v2.15.0`).
-- Dependabot: monthly, 7-day cooldown. `github.com/modelcontextprotocol/go-sdk` has its own group (`mcp-go-sdk`, all update types) and is excluded from the other Go groups, security group included, so SDK behaviour changes always arrive as their own pull request. `ci(deps)`/`chore(deps)` never release.
+- Dependabot checks for updates weekly with a 7-day cooldown. `github.com/modelcontextprotocol/go-sdk` has its own group (`mcp-go-sdk`, all update types) and is excluded from the other Go groups, security group included, so SDK behaviour changes always arrive as their own pull request. `ci(deps)`/`chore(deps)` never release.
 
 ## Releases
 
