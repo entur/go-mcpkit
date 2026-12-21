@@ -32,6 +32,7 @@ import (
 const (
 	wantNotFound = `{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"Task not found"}}`
 	wantInternal = `{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"Internal error"}}`
+	wantMismatch = `{"jsonrpc":"2.0","id":7,"error":{"code":-32020,"message":"Header mismatch"}}`
 	wantRequired = `{"requiredCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}}}`
 	taskKeys     = "[_meta createdAt lastUpdatedAt pollIntervalMs resultType status taskId ttlMs]"
 	stampLayout  = "2006-01-02T15:04:05.000Z"
@@ -619,13 +620,17 @@ func TestTaskMethodOrder(t *testing.T) {
 			{"no taskId", rpcCall{params: withMeta(nil, taskRevision, declaring()), header: http.Header{"Mcp-Name": {id}}}, jsonrpc.CodeInvalidParams, http.StatusBadRequest},
 			{"null taskId", rpcCall{params: withMeta(map[string]any{"taskId": nil}, taskRevision, declaring())}, jsonrpc.CodeInvalidParams, http.StatusBadRequest},
 			{"number taskId", rpcCall{params: withMeta(map[string]any{"taskId": 5}, taskRevision, declaring())}, jsonrpc.CodeInvalidParams, http.StatusBadRequest},
-			{"no Mcp-Name", rpcCall{params: withMeta(map[string]any{"taskId": id}, taskRevision, declaring())}, mcp.CodeHeaderMismatch, http.StatusOK},
+			{"no Mcp-Name", rpcCall{params: withMeta(map[string]any{"taskId": id}, taskRevision, declaring())}, mcp.CodeHeaderMismatch, http.StatusBadRequest},
 			{"two Mcp-Name", rpcCall{params: withMeta(map[string]any{"taskId": id}, taskRevision, declaring()), header: http.Header{"Mcp-Name": {id, id}}},
-				mcp.CodeHeaderMismatch, http.StatusOK},
+				mcp.CodeHeaderMismatch, http.StatusBadRequest},
 			{"other Mcp-Name", rpcCall{params: withMeta(map[string]any{"taskId": id}, taskRevision, declaring()), header: http.Header{"Mcp-Name": {id + "x"}}},
-				mcp.CodeHeaderMismatch, http.StatusOK},
+				mcp.CodeHeaderMismatch, http.StatusBadRequest},
+			{"invalid encoded Mcp-Name", rpcCall{params: withMeta(map[string]any{"taskId": id}, taskRevision, declaring()), header: http.Header{"Mcp-Name": {"=?base64?!?="}}},
+				mcp.CodeHeaderMismatch, http.StatusBadRequest},
+			{"other encoded Mcp-Name", rpcCall{params: withMeta(map[string]any{"taskId": id}, taskRevision, declaring()),
+				header: http.Header{"Mcp-Name": {"=?base64?" + base64.StdEncoding.EncodeToString([]byte(id+"x")) + "?="}}}, mcp.CodeHeaderMismatch, http.StatusBadRequest},
 			{"Mcp-Name before the handle", rpcCall{params: withMeta(map[string]any{"taskId": "t1.k1.AAAA"}, taskRevision, declaring())},
-				mcp.CodeHeaderMismatch, http.StatusOK},
+				mcp.CodeHeaderMismatch, http.StatusBadRequest},
 		} {
 			tc.c.method = method
 			r := f.do(tc.c)
@@ -642,11 +647,21 @@ func TestTaskMethodOrder(t *testing.T) {
 				if r.body != wantNotFound {
 					t.Errorf("%s %s: %s", method, tc.name, r.body)
 				}
+			case mcp.CodeHeaderMismatch:
+				if r.body != wantMismatch {
+					t.Errorf("%s %s: %s", method, tc.name, r.body)
+				}
 			}
 		}
 	}
 	if n, s, _ := f.counts(); n != runs || s != starts {
 		t.Error("a refused task method ran the tool")
+	}
+	// Mcp-Name is compared after decoding an encoded value.
+	get := taskCall(methodTaskGet, id)
+	get.header["Mcp-Name"] = []string{"=?base64?" + base64.StdEncoding.EncodeToString([]byte(id)) + "?="}
+	if r := f.do(get); r.status != http.StatusOK || str(r, "status") != "working" {
+		t.Errorf("encoded Mcp-Name: %d %s", r.status, r.body)
 	}
 	for _, want := range []string{"tasks/get -32021", "tasks/cancel -32602", "tasks/update -32020"} {
 		if !slices.Contains(f.reqs, want) {
@@ -742,7 +757,8 @@ func TestTaskHandleBinding(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newTaskFixture(t, taskConfig{})
 		f.state["j"] = "running"
-		if r := f.task(methodTaskGet, early); str(r, "status") != "working" {
+		// lastUpdatedAt is never before createdAt.
+		if r := f.task(methodTaskGet, early); str(r, "status") != "working" || str(r, "lastUpdatedAt") != str(r, "createdAt") {
 			t.Errorf("29 s ahead: %s", r.body)
 		}
 		if r := f.task(methodTaskGet, late); r.body != wantNotFound {
@@ -1015,7 +1031,8 @@ func TestTaskListen(t *testing.T) {
 		"undeclared, no task IDs":   {map[string]any{}, map[string]any{"toolsListChanged": true}},
 		"undeclared, taskIds value": {map[string]any{}, map[string]any{"taskIds": "t1"}},
 	} {
-		if r := listen(c.caps, c.n); r.status != http.StatusOK || !strings.Contains(r.body, "notifications/subscriptions/acknowledged") || strings.Contains(r.body, "taskIds") {
+		if r := listen(c.caps, c.n); r.status != http.StatusOK || !strings.HasPrefix(r.body, "event: message\ndata: ") ||
+			!strings.Contains(r.body, "notifications/subscriptions/acknowledged") || strings.Contains(r.body, "taskIds") {
 			t.Errorf("%s: %d %s", name, r.status, r.body)
 		}
 	}
@@ -1023,19 +1040,29 @@ func TestTaskListen(t *testing.T) {
 	if r := listen(map[string]any{}, nil); r.err == nil || r.err.Code != jsonrpc.CodeInvalidParams {
 		t.Errorf("listen without notifications: %s", r.body)
 	}
-	// A body over the cap is still the transport's 413, never dispatched.
+	// A body over the cap is still the transport's 413, never dispatched,
+	// and still closes an HTTP/1.1 connection: the task route's writer sits
+	// inside the body cap.
 	reqs := len(f.reqs)
 	body := mustJSON(map[string]any{"jsonrpc": "2.0", "id": 7, "method": "subscriptions/listen",
 		"params": withMeta(map[string]any{"notifications": ids}, taskRevision, map[string]any{})})
-	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(append(bytes.Repeat([]byte(" "), minTaskBody), body...)))
+	srv := httptest.NewServer(f.h)
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/mcp", bytes.NewReader(append(bytes.Repeat([]byte(" "), minTaskBody), body...)))
+	if err != nil {
+		t.Fatal(err)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("Mcp-Protocol-Version", taskRevision)
 	req.Header.Set("Mcp-Method", "subscriptions/listen")
-	rec := httptest.NewRecorder()
-	f.h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusRequestEntityTooLarge || len(f.reqs) != reqs {
-		t.Errorf("over the cap: %d, events %q", rec.Code, f.reqs[reqs:])
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	srv.Close() // waits for the handler
+	if resp.StatusCode != http.StatusRequestEntityTooLarge || resp.Proto != "HTTP/1.1" || !resp.Close || len(f.reqs) != reqs {
+		t.Errorf("over the cap: %s %d, close %v, events %q", resp.Proto, resp.StatusCode, resp.Close, f.reqs[reqs:])
 	}
 	if want := []string{"subscriptions/listen -32021", "subscriptions/listen result"}; !slices.Equal(f.reqs[:2], want) {
 		t.Errorf("request events %q", f.reqs)
@@ -1050,7 +1077,7 @@ func TestTaskListen(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("Mcp-Protocol-Version", "2025-03-26")
-	rec = httptest.NewRecorder()
+	rec := httptest.NewRecorder()
 	f.h.ServeHTTP(rec, req)
 	answers := map[string]string{}
 	for line := range strings.Lines(rec.Body.String()) {

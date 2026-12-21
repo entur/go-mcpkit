@@ -17,6 +17,8 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -405,7 +407,9 @@ func (ep *Endpoint) answerTask(ctx context.Context, route, method string, req mc
 		if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &id) != nil {
 			return nil, errTaskNotFound
 		}
-		if names := poll.Extra.Header.Values("Mcp-Name"); len(names) != 1 || names[0] != id {
+		if names := poll.Extra.Header.Values("Mcp-Name"); len(names) != 1 || !nameIs(names[0], id) {
+			x, _ := ctx.Value(taskExchangeKey{}).(*taskExchange)
+			x.mismatch.Store(true)
 			return nil, errHeaderMismatch
 		}
 		principal, ok := ep.tasks.identity(ctx)
@@ -494,7 +498,7 @@ func (tr *taskRun) choose(ep *Endpoint, o outcome) TaskStep {
 		return TaskCreated
 	}
 	h := tr.handle
-	polled := &taskResult{ResultType: "complete", TaskID: h.id, CreatedAt: stamp(h.issued), LastUpdatedAt: stamp(now),
+	polled := &taskResult{ResultType: "complete", TaskID: h.id, CreatedAt: stamp(h.issued), LastUpdatedAt: stamp(max(now, h.issued)),
 		TTLMs: int64(min(h.expires-h.issued, math.MaxInt64)), PollIntervalMs: t.poll.Milliseconds()}
 	switch {
 	case o.rec != nil, !o.started, errors.Is(o.err, ErrNoTaskObservation):
@@ -582,36 +586,117 @@ func stamp(ms uint64) string {
 	return time.UnixMilli(int64(min(ms, math.MaxInt64))).UTC().Format("2006-01-02T15:04:05.000Z")
 }
 
-type bodyCopyKey struct{}
-
-// bodyCopy keeps what the transport reads of a request body. Read returns
-// the original reader's bytes and errors unchanged, and Close is the
-// original's.
-type bodyCopy struct {
-	io.ReadCloser
-	data []byte
+// nameIs reports whether an Mcp-Name value is want, after decoding a value
+// wrapped as =?base64?…?= with standard base64, as go-sdk does for the
+// headers it checks. A wrapped value that does not decode is no name.
+func nameIs(v, want string) bool {
+	if inner, ok := strings.CutPrefix(v, "=?base64?"); ok {
+		if inner, ok = strings.CutSuffix(inner, "?="); ok {
+			b, err := base64.StdEncoding.DecodeString(inner)
+			return err == nil && string(b) == want
+		}
+	}
+	return v == want
 }
 
-func (c *bodyCopy) Read(p []byte) (int, error) {
-	n, err := c.ReadCloser.Read(p)
-	c.data = append(c.data, p[:n]...)
+type taskExchangeKey struct{}
+
+// taskExchange is the request-local state of one HTTP request to a task
+// endpoint. As the request body it returns the original reader's bytes and
+// errors unchanged, keeps its Close, and copies what the transport reads.
+type taskExchange struct {
+	io.ReadCloser
+	data []byte
+	// listens is parsed once from data, since a batch's calls dispatch
+	// concurrently: whether each subscriptions/listen call, by ID, names
+	// task IDs.
+	parse   sync.Once
+	listens map[jsonrpc.ID]bool
+	// mismatch is set when task processing answered -32020.
+	mismatch atomic.Bool
+}
+
+func (x *taskExchange) Read(p []byte) (int, error) {
+	n, err := x.ReadCloser.Read(p)
+	x.data = append(x.data, p[:n]...)
 	return n, err
 }
 
-// copyBody gives a task endpoint's request a request-local copy of its capped
-// body as the transport reads it, for the listen check; the transport's read
-// stays the only read. Other endpoints pass through. Eligibility is fixed
-// once registration closes, before Handler returns.
-func copyBody(ep *Endpoint, next http.Handler) http.Handler {
+// namesTaskIDs reports whether the body's subscriptions/listen call with id
+// names task IDs in its own params.notifications.taskIds.
+func (x *taskExchange) namesTaskIDs(id jsonrpc.ID) bool {
+	x.parse.Do(func() {
+		// A batch decodes into a fresh slice: decoding into one that holds
+		// x.data would overwrite the copy.
+		var msgs []json.RawMessage
+		if body := bytes.TrimLeft(x.data, " \t\r\n"); len(body) > 0 && body[0] == '[' {
+			if json.Unmarshal(body, &msgs) != nil {
+				return
+			}
+		} else {
+			msgs = []json.RawMessage{x.data}
+		}
+		x.listens = map[jsonrpc.ID]bool{}
+		for _, m := range msgs {
+			msg, err := jsonrpc.DecodeMessage(m)
+			r, ok := msg.(*jsonrpc.Request)
+			if err != nil || !ok || r.Method != "subscriptions/listen" {
+				continue
+			}
+			var params, notifications map[string]json.RawMessage
+			var ids []json.RawMessage
+			x.listens[r.ID] = json.Unmarshal(r.Params, &params) == nil && json.Unmarshal(params["notifications"], &notifications) == nil &&
+				json.Unmarshal(notifications["taskIds"], &ids) == nil && len(ids) > 0
+		}
+	})
+	return x.listens[id]
+}
+
+// taskWriter answers HTTP 400 in place of 200 when the request's task
+// processing answered -32020, which go-sdk sends with no status of its own.
+// Only a single 2026-07-28 call can carry that code: a declaring request's
+// Mcp-Protocol-Version header must equal its protocol version, and go-sdk
+// refuses batches from 2025-06-18 on. Everything else passes through.
+type taskWriter struct {
+	http.ResponseWriter
+	x      *taskExchange
+	status bool // a final status was written
+}
+
+func (w *taskWriter) WriteHeader(code int) {
+	if code >= http.StatusOK && !w.status {
+		w.status = true
+		if code == http.StatusOK && w.x.mismatch.Load() {
+			code = http.StatusBadRequest
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *taskWriter) Write(p []byte) (int, error) {
+	if !w.status {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *taskWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// withExchange gives a task endpoint's request its exchange, as body and
+// context value, and the writer that sets the status of -32020. It sits
+// inside the body cap, so http.MaxBytesReader keeps the outer writer. Other
+// endpoints pass through. Eligibility is fixed once registration closes,
+// before Handler returns.
+func withExchange(ep *Endpoint, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if len(ep.eligible) == 0 {
 			next.ServeHTTP(w, r)
 			return
 		}
-		c := &bodyCopy{ReadCloser: r.Body}
-		r = r.WithContext(context.WithValue(r.Context(), bodyCopyKey{}, c))
-		r.Body = c
-		next.ServeHTTP(w, r)
+		x := &taskExchange{ReadCloser: r.Body}
+		r = r.WithContext(context.WithValue(r.Context(), taskExchangeKey{}, x))
+		r.Body = x
+		next.ServeHTTP(&taskWriter{ResponseWriter: w, x: x}, r)
 	})
 }
 
@@ -619,33 +704,8 @@ func copyBody(ep *Endpoint, next http.Handler) http.Handler {
 // IDs in its own params.notifications.taskIds without declaring the
 // extension; nil leaves the request to the SDK.
 func listenRefusal(ctx context.Context, req mcp.Request) error {
-	c, _ := ctx.Value(bodyCopyKey{}).(*bodyCopy)
-	if c == nil || declares(req) {
-		return nil
-	}
-	// A batch decodes into a fresh slice: decoding into one that holds
-	// c.data would overwrite the copy the batch's other members read.
-	var msgs []json.RawMessage
-	if body := bytes.TrimLeft(c.data, " \t\r\n"); len(body) > 0 && body[0] == '[' {
-		if json.Unmarshal(body, &msgs) != nil {
-			return nil
-		}
-	} else {
-		msgs = []json.RawMessage{c.data}
-	}
-	for _, m := range msgs {
-		msg, err := jsonrpc.DecodeMessage(m)
-		r, ok := msg.(*jsonrpc.Request)
-		if err != nil || !ok || r.Method != "subscriptions/listen" || r.ID != req.GetID() {
-			continue
-		}
-		var params, notifications map[string]json.RawMessage
-		var ids []json.RawMessage
-		if json.Unmarshal(r.Params, &params) == nil && json.Unmarshal(params["notifications"], &notifications) == nil &&
-			json.Unmarshal(notifications["taskIds"], &ids) == nil && len(ids) > 0 {
-			return errTaskUndeclared
-		}
-		return nil
+	if x, _ := ctx.Value(taskExchangeKey{}).(*taskExchange); x != nil && !declares(req) && x.namesTaskIDs(req.GetID()) {
+		return errTaskUndeclared
 	}
 	return nil
 }

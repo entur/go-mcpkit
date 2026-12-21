@@ -68,7 +68,8 @@ type HTTPOptions struct {
 // wrapper, the shared subject limiter (Protected routes), AfterLimit, request
 // observation (with Observer.Request) and the stateless JSON-response
 // transport, which sees the configured route path in a private context value
-// and, on a task endpoint's route, a copy of the capped body as it reads it.
+// and, on a task endpoint's route, a copy of the capped body as it reads it
+// and a writer that answers -32020 with HTTP 400.
 // An error before sealing (a refused option, a route conflict or a body cap
 // below 8 KiB for a task endpoint) leaves the builder open; discard Mux then.
 func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
@@ -113,7 +114,7 @@ func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 		if report != nil {
 			h = observeUndispatched(ep.name, report, h)
 		}
-		h = copyBody(ep, h)
+		h = withExchange(ep, h)
 		// The configured route, inside every hook: approval binds it (ADR
 		// 0005).
 		h = withRoute(r.Path, h)
