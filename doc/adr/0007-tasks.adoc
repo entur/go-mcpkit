@@ -126,14 +126,14 @@ A tool with a task policy observes one job, identified by the tool, its validate
 The tool checks the caller's access to the job on every run, and so on every poll. Neither the arguments nor the
 selector grant authority.
 
-* Observations of the job are monotone for the handle's lifetime. Once a run reports the job not pending, every later
-  run reports it not pending, with the same job, terminal state, success or error class and substantive result. Only
-  per-run identifiers such as an event ID, observation times, and descriptive fields the tool documents as refreshed
-  may differ.
-* Only a positive observation of unfinished work is pending. On a poll, a run that cannot observe the job (a
-  transient failure, a lost permission, an answer that does not match the selector) returns `ErrNoTaskObservation`.
-  Outside a poll, the tool reports such a failure as an ordinary error.
-* Any other handler error on a poll is final, and later runs report the same.
+* Observations of the bound job are monotone throughout the handle's lifetime. Once an observation is terminal, every
+  later observation has the same job, terminal state, success or error class and substantive result. Only per-run
+  identifiers, observation times and documented descriptive fields outside the outcome may differ.
+* Only a positive observation of unfinished work may be pending. On a poll, a handler unable to observe the bound job
+  returns `ErrNoTaskObservation`, including on transient failure, a missing job, lost access or a selector mismatch.
+  This supplies no observation, even after completion. Outside a poll the handler reports such a failure as an
+  ordinary error.
+* Any other handler error on a poll is a terminal observation.
 * Validation, decoding, the selector's meaning and the outcome semantics do not change while a handle is live.
 * Its output policy fits every final result with any accepted token.
 * A host issues handles only once every serving replica can resolve them.
@@ -144,11 +144,11 @@ On a configured HTTP route to an endpoint with an eligible tool:
 
 * `server/discover` adds `"extensions": {"io.modelcontextprotocol/tasks": {}}` to a copy of the capabilities.
   `initialize`, tool descriptors and every other endpoint keep their capabilities.
-* No task notification is sent and no task ID is acknowledged. A dispatched `subscriptions/listen` that names task
-  IDs in `params.notifications.taskIds` and does not declare the extension answers `-32021` with
-  `requiredCapabilities` naming the extension. Otherwise the SDK acknowledges it without task IDs. The kit reads the
-  IDs from a request-local copy of the capped body, taken as the SDK reads it. The copy changes neither the bytes, the
-  read errors, `Close`, the writer nor the SDK's summary callback, and the SDK's read stays the only read.
+* Send no task notifications and acknowledge no task IDs. For each dispatched `subscriptions/listen`, check that
+  call's own `params.notifications.taskIds`. If it names task IDs without declaring the extension, return `-32021`
+  with the same `error.data.requiredCapabilities` as in Poll, before acknowledgement. In every other case leave the
+  request to the SDK, including its validation. Take a request-local copy of the capped body as the SDK reads it.
+  Preserve the bytes, read errors, Close, writer and summary callback. Add no separate read.
 
 Task behaviour needs a configured HTTP route. Over stdio, discovery, listen and tool calls stay ordinary, and a
 dispatched task method answers `-32601` without opening a handle or running a tool.
@@ -163,21 +163,22 @@ before dispatch keeps the SDK's answer.
 
 === Call
 
-A `tools/call` to an eligible tool runs the ordinary call boundary once: guards, issuance, validation, the handler and
-packing. Before the handler runs, the kit fixes the gate decision, the registered name, the binding and a detached
-copy of the validated argument bytes, omitted arguments as `{}`. Nothing the handler does changes them. The kit
-answers a task, and discards the packed result, when all of these hold:
+Run the ordinary call boundary once. Only consider creation on a configured HTTP route for an eligible tool. If the
+declaration is absent or the raw arguments exceed 2 KiB, skip both `Principal` and `Pending` and return the ordinary
+answer. On a `Protected` route require a valid `Principal` for creation. If it returns an error or invalid identity,
+skip `Pending` and return the ordinary answer.
 
-* the request declares the extension;
-* the raw arguments are at most 2 KiB;
-* on a `Protected` endpoint, `Principal` returns a valid identity;
-* the handler returned without error, and `Pending(out)` reports pending with a selector of at most 32 bytes.
+For a creation candidate, fix the declaration, registered name, binding and a detached copy of the validated argument
+bytes before the handler runs. Omitted arguments are `{}`.
 
-The declaration and the argument size are checked before `Principal` is called, and `Pending` is called once, only
-when every earlier condition holds. Otherwise the kit answers the packed result, as without a policy. A pending
-observation is discarded, so its pack failure reaches `PackFailed` and does not prevent the task; a recovered panic of
-the run does. A `tools/call` that does not declare the extension never gets a task, and is never refused for not
-declaring it.
+On a creation candidate or admitted get, call `Pending` exactly once on a successful handler's typed output before
+packing. Recover the predicate separately and pack once even if it panics. Preserve packing diagnostics. A
+task-processing panic follows Recovery. A recovered run panic prevents creation and retains the ordinary fallback on
+the initial call.
+
+In the absence of a panic, create a task on the initial call exactly when `Pending` reports pending with a selector of
+at most 32 bytes. Discard that run's packed result. A packing error reaches `PackFailed` and permits creation.
+Otherwise return the ordinary answer. A get never creates another task.
 
 [source,json]
 ----
@@ -190,10 +191,10 @@ Times are RFC 3339 in UTC, with milliseconds. The SDK adds `_meta["io.modelconte
 
 === Poll
 
-`tasks/get`, `tasks/cancel` and `tasks/update` are answered in this order:
+On a configured HTTP route, answer dispatched `tasks/get`, `tasks/cancel` and `tasks/update` in this order.
 
-. A request that does not declare the extension: `-32021`, with `requiredCapabilities` equal to
-  `{"extensions": {"io.modelcontextprotocol/tasks": {}}}`.
+. Without the declaration, return `-32021` with `error.data.requiredCapabilities` equal to
+  `{"extensions":{"io.modelcontextprotocol/tasks":{}}}`.
 . `params.taskId` absent or not a string: `-32602` with the fixed message `Task not found`. The kit reads `taskId` as
   raw JSON, so no value fails decoding.
 . An `Mcp-Name` header that is not exactly one value equal to `params.taskId`: `-32020`. The HTTP status follows the
@@ -219,8 +220,8 @@ Times are RFC 3339 in UTC, with milliseconds. The SDK adds `_meta["io.modelconte
   as the time of this run, `ttlMs` and `pollIntervalMs`.
 
 The inline result is the packed `CallToolResult`: `content`, `structuredContent` and `isError` as present, with no
-`resultType` or `_meta` of its own. A poll of a completed job answers `completed` again, from its own run. A poll
-without an observation conveys no transition. A typed read has no execution-level JSON-RPC error, so the kit never
+`resultType` or `_meta` of its own. A later poll that obtains an observation of a completed job answers `completed`
+again from that run. A poll without an observation conveys no transition. A typed read has no execution-level JSON-RPC error, so the kit never
 answers `failed`, and it never answers `cancelled`.
 
 On a `Protected` endpoint, `tasks/cancel` and `tasks/update` are authorised by the endpoint's admission and the bound
@@ -240,7 +241,7 @@ taskId    = "t1." + key ID + "." + unpadded base64url(nonce | sealed)
 * `enc` is ADR 0005's: each field as a 32-bit big-endian length followed by its bytes. `issued` and `expires` are
   Unix milliseconds as 64-bit big-endian integers.
 * Each `Secret` is dedicated to the tasks of one audience: 32 to 64 cryptographically random bytes, or the 32-byte
-  HMAC-SHA256 child of a random root of at least 32 bytes. A child's label is fixed and versioned, equals no other
+  HMAC-SHA256 child of an audience-specific random root of at least 32 bytes. A child's label is fixed and versioned, equals no other
   signing or derivation input under that root, and no verification under that root returns a computed MAC. One key
   seals at most 2^32 handles across all replicas.
 * The nonce comes from a cryptographic random source, so handles are distinct with overwhelming probability.
@@ -256,8 +257,10 @@ taskId    = "t1." + key ID + "." + unpadded base64url(nonce | sealed)
 * Every replica serving an endpoint uses the same keys, task tools and policies, with clocks within 30 s of each
   other. ADR 0005's "Key custody" and the three "Rotation" steps apply to task keys, with the TTL in place of the
   lifetime. There is no epoch: ending every task means removing every key that may have sealed a live handle.
-  Replacing the only key in one step revokes every task; stop issuing before the switch and resume once every serving
-  replica holds the new key. A replica without the tool's task policy answers its handles as not found.
+  Replacing the only key in one step revokes every task. Stop issuing before the switch, for example by removing
+  task support, and resume once every serving replica holds the new key. A task endpoint answers handles naming an
+  ineligible tool as not found after the preceding admission checks. With no eligible tools the endpoint retains the
+  SDK's ordinary unknown-method behaviour.
 
 === Recovery
 
@@ -275,14 +278,16 @@ taskId    = "t1." + key ID + "." + unpadded base64url(nonce | sealed)
 * `Completed` fires once per started run, after the answer is decided. Its sizes, output and error flags describe the
   run, even when the answer discards it. `Task` is `TaskNone` for an ordinary answer, the fallback included;
   `TaskCreated`, `TaskWorking` or `TaskCompleted` for the matching task answer; and `TaskUnused` when task processing
-  failed after the run, or the poll had no tool outcome.
+  failed after the run started, or the poll had no tool outcome.
 * ADR 0009's `Request` reports protocol calls, task methods included. Its method list gains `tasks/get`,
   `tasks/cancel` and `tasks/update`, and its outcomes gain `-32020` and `-32021`. `tasks/cancel` and `tasks/update`
-  run no tool and fire no other observer.
+  run no tool and emit no `Started`, `Completed` or `PackFailed`. A task-processing panic still emits `Recovered` as
+  specified in Recovery.
 * Each run gets its token as any call does. A result a client receives carries the token of its run under ADR 0002's
   rules. A task answer and a `working` answer carry none.
-* No observation field carries a handle or a selector, and the kit never logs either. A host treats `Mcp-Name` in
-  request hooks, and the sensitive causes of `Recovered` and `PackFailed`, as secrets.
+* Ordinary observation fields carry no handle or selector. The kit never logs either. The sensitive causes of
+  `Recovered` and `PackFailed` can contain either. Treat those causes, the selector available through the poll
+  context and a task method's `Mcp-Name` as secrets.
 
 === Contract
 
