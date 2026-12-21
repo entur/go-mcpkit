@@ -3,7 +3,7 @@ module github.com/entur/go-mcpkit
 go 1.27.5
 
 require (
-	github.com/google/jsonschema-go v0.4.3
+	github.com/google/jsonschema-go v0.4.4
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	golang.org/x/time v0.16.0
 )
