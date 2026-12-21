@@ -817,18 +817,35 @@ func TestApprovalBinding(t *testing.T) {
 	}
 }
 
-// A rolling deployment can change only the declared effect. Even identical
-// arguments, review text and canonical bytes cannot authorize a deletion.
+// v0.9.0 issued this challenge with newAFX(t, afxConfig{}) at Unix 1700000000
+// for the default note call. Issuing it with the current build would hide a
+// change to the additive approval format during a rolling upgrade.
+func TestApprovalFromV090(t *testing.T) {
+	f := newAFX(t, afxConfig{})
+	f.clock.Store(1_700_000_001)
+	ch := challenge{
+		id:    "mcpkit.approval.H2EpoR5UVkcLMM3P-OOYpA",
+		state: "AQJrMQAAAABlU_EAAAAAAGVT8iwfYSmhHlRWRwswzc_445ikAmUxzpRiOilhuesgWIVHqeaHVQi6MGT2m-8wFjNlu6r4Hk-q0a0TRhur3I0535QB-YOcpzgJODSrviH7AG05HiKEkw",
+	}
+	if r := f.redeem(acall{tool: "note"}, ch, accept(ch)); r.saved() != "hello" {
+		t.Fatalf("could not redeem v0.9.0 approval: %s", r.body)
+	}
+}
+
+// Identical arguments, review text and canonical bytes cannot authorize
+// another effect under the same tool name.
 func TestApprovalChangeBinding(t *testing.T) {
 	edit := newAFX(t, afxConfig{effect: Update})
 	trash := newAFX(t, afxConfig{effect: SoftDelete})
 	call := acall{tool: "note"}
 	ch := edit.ask(call)
-	if r := trash.redeem(call, ch, accept(ch)); trash.last().Approval != ApprovalUnverified || r.literal() != litInvalid {
-		t.Fatalf("update approval reused for deletion: %s", r.body)
-	}
-	if p, c := trash.sink.counts(); p != 0 || c != 0 {
-		t.Fatalf("changed effect reached the module: %d prepares, %d commits", p, c)
+	for name, target := range map[string]*afx{"additive": newAFX(t, afxConfig{}), "deletion": trash} {
+		if r := target.redeem(call, ch, accept(ch)); target.last().Approval != ApprovalUnverified || r.literal() != litInvalid {
+			t.Fatalf("update approval reused for %s: %s", name, r.body)
+		}
+		if p, c := target.sink.counts(); p != 0 || c != 0 {
+			t.Fatalf("%s reached the module: %d prepares, %d commits", name, p, c)
+		}
 	}
 	ch = trash.ask(call)
 	if r := trash.redeem(call, ch, accept(ch)); trash.last().Approval != ApprovalGranted {
@@ -1305,7 +1322,9 @@ func TestApprovalRegistration(t *testing.T) {
 }
 
 func TestChangeAdmission(t *testing.T) {
-	changes := map[string]WriteEffect{"edit": Update, "pk.trash": SoftDelete}
+	// Endpoint permissions can span registrations. Package permissions
+	// must match the current package even if the endpoint still lists a removed tool.
+	changes := map[string]WriteEffect{"edit": Update, "pk.trash": SoftDelete, "pk.removed": Update}
 	opts := EndpointOptions{Implementation: mcp.Implementation{Name: "p"}, Access: Protected(passThrough, "t"),
 		Instructions: instructions(t), Writes: &WritePolicy{Authorize: allowWrites, AllowedChanges: changes}}
 	legacy, err := New(Options{}).Endpoint("p", opts)
@@ -1354,7 +1373,15 @@ func TestChangeAdmission(t *testing.T) {
 	pkg := Package{Name: "pk", Owner: Owner{Team: "T", Contact: "t@example.com"},
 		Tools: []Tool{Write(sink.tool("pk.add", "Save")), Write(trash)}}
 	h := HostPolicy{AllowWrites: true, Failures: approvalSummaries()}
-	for _, allowed := range []map[string]WriteEffect{nil, {"pk.trash": Update}} {
+	h.Admit = func(PackageInfo, []ToolInfo) error {
+		t.Fatalf("invalid package permissions reached Admit: %v", h.AllowedChanges)
+		return nil
+	}
+	for _, allowed := range []map[string]WriteEffect{
+		nil,
+		{"pk.trash": Update},
+		{"pk.trash": SoftDelete, "pk.removed": Update},
+	} {
 		h.AllowedChanges = allowed
 		if err := ep.AddPackage(pkg, h); err == nil || len(ep.Catalog()) != 1 {
 			t.Fatalf("package with permissions %v was not refused atomically: %v", allowed, err)

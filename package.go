@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"unicode"
@@ -141,6 +142,7 @@ type HostPolicy struct {
 	AllowWrites bool
 	// AllowedChanges pins each Update or SoftDelete to its exact tool name
 	// in this package. Both this policy and WritePolicy must permit it.
+	// A name absent from the package rejects the entire package.
 	AllowedChanges map[string]WriteEffect
 	// Wording holds the host's wording for the package's tools, keyed by
 	// exact tool name. A key that names no tool of the package, or an entry
@@ -229,9 +231,6 @@ func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error {
 		if x.effect.write && !h.AllowWrites {
 			return toolError(d, errors.New("a write needs HostPolicy.AllowWrites"))
 		}
-		if changes[d.Name] != x.effect.change {
-			return toolError(d, errors.New("declared effect does not match HostPolicy.AllowedChanges"))
-		}
 		if t.short != nil && !shortText(*t.short) {
 			return toolError(d, errors.New("the short description is blank or longer than 1,024 code points"))
 		}
@@ -241,6 +240,10 @@ func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error {
 		if slices.ContainsFunc(batch, func(o *prepared) bool { return o.desc.Name == d.Name }) {
 			return toolError(d, errors.New("declared twice in the package"))
 		}
+		if changes[d.Name] != x.effect.change {
+			return toolError(d, errors.New("declared effect does not match HostPolicy.AllowedChanges"))
+		}
+		delete(changes, d.Name)
 		src := ToolWording{Title: d.Title, Description: d.Description, Short: t.short}.clone()
 		based := wordingPin(p.Name, d.Name, src)
 		w, reviewed := words[d.Name]
@@ -256,6 +259,9 @@ func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error {
 			Idempotent: d.Annotations.IdempotentHint,
 			OpenWorld:  d.Annotations.OpenWorldHint == nil || *d.Annotations.OpenWorldHint,
 			Suggested:  src.clone(), Effective: eff.clone(), Based: based})
+	}
+	if len(changes) != 0 {
+		return fail("HostPolicy.AllowedChanges names no tool of this package: %q", slices.Sorted(maps.Keys(changes)))
 	}
 	if keys := words.unknown(batch); keys != nil {
 		return fail("wording names no tool of this package: %q", keys)
