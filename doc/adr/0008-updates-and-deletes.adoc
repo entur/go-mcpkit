@@ -1,0 +1,155 @@
+= 8. Updating and deleting an existing record
+
+Date: 2026-12-21
+
+== Status
+
+Proposed. Accept before merging an implementation. This extends link:0003-write-tools.adoc[ADR 0003] with two
+opt-in write effects. Both require the approval flow in link:0005-write-approval.adoc[ADR 0005]. Existing writes
+keep their behaviour.
+
+== Context
+
+Creating a draft adds a record. Editing a shared document changes what every reader sees. Deleting it hides
+it everywhere it is shared. Appending a revision preserves history but changes the current document.
+The https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations[MCP tool annotations]
+reserve `destructiveHint: false` for additive writes.
+
+A host may allow edits while reserving deletion for a separate workflow. A caller may lose access, or another
+writer may change the document or its audience, while a confirmation is on screen. Approval has to cover the
+specific change, and the store has to enforce its preconditions at the point of writing.
+
+== Decision
+
+=== One effect per tool
+
+`WriteTool` declares a fixed `Effect` of type `WriteEffect`. Its zero value is `Additive`. The kit derives
+`readOnlyHint: false` for every write and sets `destructiveHint` as follows.
+
+[cols="1,4,1",options="header"]
+|===
+|Effect |Permitted change |destructiveHint
+
+|`Additive`
+|Add a record under ADR 0003, including a proposal awaiting a separate decision.
+|`false`
+
+|`Update`
+|Edit or replace the contents of one existing, live record at an expected revision. Retain the prior revision.
+|`true`
+
+|`SoftDelete`
+|Move one live record at an expected revision to a recoverable trash bin. Exclude it from ordinary reads.
+|`true`
+|===
+
+Use distinct tool names for each effect. Arguments cannot select the effect. An update cannot create a missing
+record, delete it or restore it. Removing one reference to a shared record is a different operation from deleting
+the record everywhere. This decision excludes changes to sharing or permissions and bulk or cascading changes.
+
+=== When deletion is allowed
+
+`SoftDelete` applies to any kind of application data with a working trash bin, such as a document, message or
+issue. The application or its storage provider must let an authorized user find and restore the same item with
+its content and retained history. A backup, an audit log or a deletion flag alone is insufficient.
+
+Infrastructure deletion is always excluded, even when a provider offers a trash bin. A document in a bucket
+may qualify. The bucket, a database or a virtual machine never qualifies. The same exclusion applies to a file
+whose deletion triggers an automated teardown of infrastructure.
+
+The host reviews the target types and restore path before admitting a tool. The module enforces the rule for
+the actual target. If the item would bypass the trash bin, refuse the operation. Restoration stays in the
+application's existing workflow. This decision grants no authority to empty the bin or permanently erase an item.
+
+=== Registration
+
+* Use the existing `AddWriteTool` and packaged `Write` paths through `tool.go`. Reject unknown effects and
+  conflicting hints. Keep the descriptor's `openWorldHint` and derive `idempotentHint` from the reviewed
+  `Idempotent` promise. Approval alone gives no such guarantee.
+* For either new effect require a `Protected` HTTP endpoint, `WritePolicy.Authorize`, `WritePolicy.Approval`
+  and a tool with `Prepare`. Reject `Handle` for these effects.
+* Require an explicit match on tool name and effect in the endpoint's `WritePolicy`. A packaged tool also
+  requires `HostPolicy.AllowWrites` and an explicit name and effect match in its `HostPolicy`. An empty list
+  permits neither new effect. Freeze these declarations with the policies. A mismatch refuses the entire
+  package before any tool registers.
+* Expose the effect in `ToolInfo` for `Admit` and in `CatalogEntry` for both registration paths. Interpret it
+  only for writes. Keep existing read and additive catalog snapshots stable. `CatalogFilter` affects discovery
+  only. Calling a tool by name follows the same write checks regardless of visibility.
+
+=== What is approved
+
+Follow ADR 0005 on every round, including endpoint and configured package authorization, client trust and
+capability checks. A client without supported form elicitation cannot perform these changes. The confirmation
+is client-attested. A host requiring evidence that a person approved must obtain a separately authenticated
+decision bound to the same change. An unattended client gets no exemption.
+
+The module's `Prepare` has no effects. Before showing any content it checks the caller's authority over the
+target and the requested action. Resolve a stable record identity and check the caller's expected revision.
+Never substitute the latest revision. A reused name must never select a replacement record.
+
+* The kit binds each new effect to the approval. Changing a tool's effect invalidates its outstanding approvals.
+  Additive writes keep ADR 0005's binding unchanged. The module versions the semantics and target in
+  `WritePlan.Domain`. Its deterministic `Canonical` includes the action, record identity, expected revision,
+  affected scope and its version, the exact proposed change and an operation identifier from the original request.
+* For deletion, include the trash destination and retention policy in `Canonical`. Show where the item will
+  disappear, who can restore it, how to find it and how long it stays recoverable in the bin.
+* `Text` identifies the target unambiguously, states the action, revision and affected scope, and shows the
+  complete change. If the caller cannot review the full effect safely, refuse. Keep ADR 0005's limits of
+  32 KiB for `Canonical` and 8 KiB for `Text`. Never truncate the review.
+* On acceptance, prepare again and verify the binding. A changed proposal requires a fresh review. A declined,
+  unsupported or invalid response never enters `Commit`. The stateless challenge retains ADR 0005's replay rules.
+
+=== What is committed
+
+The host's store must enforce these conditions atomically across all writers and replicas.
+
+. Verify the caller's current permission for this action and target. Check that the same record is live at
+  the approved revision and that the affected scope still matches. For deletion, verify that the item will
+  enter the approved bin under the reviewed retention policy. A change to any precondition after the second
+  `Prepare` must still prevent a stale write.
+. Ensure at most one effect per operation. Scope the identifier to the verified caller and deployment and reject
+  reuse for a different proposal. Enforce uniqueness for at least the full approval and retry windows, including
+  clock skew. A round's event ID cannot serve as this identifier.
+. Apply exactly the reviewed change, advance to a fresh revision and persist a minimal receipt together.
+  Never reuse a revision, even after restoring identical content. On conflict require a new read and approval.
+
+The kit never retries or rolls back a write. A lost reply can leave the outcome unknown. Repeating the call may
+fail in `Prepare` because the record has changed or disappeared. The host provides an authorized way to check the
+receipt by operation identifier, even after deletion. Disclose only the permitted outcome. The kit stores no
+receipts and promises no repeatable response.
+
+=== Example
+
+A caller reviews replacing revision 7 of a runbook visible in two workspaces. If another writer saves revision 8
+or adds a third workspace before the commit, the original approval cannot change the runbook. The caller reads
+the new state and reviews the change again. If a deletion succeeds but the reply is lost, the caller checks the
+receipt before taking further action. A missing runbook alone cannot establish who deleted it.
+
+== Consequences
+
+* An endpoint serving `Handle` writes must migrate them to `Prepare` or serve the new tools on a separate
+  endpoint. ADR 0005 still requires one approval mode per endpoint. Staging an expiring proposal under ADR 0003
+  remains available when a separate service performs the final change.
+* Hosts can enable updates first and review deletion separately. To disable a tool, omit its registration on
+  every serving replica. To stop new calls during rollout, deny them in `Authorize`. An in-flight `Commit`
+  can still finish.
+* Finalize Go field names with the first consumer. Adding exported struct fields can break unkeyed literals.
+  Change `doc/contract.md` with the implementation.
+
+=== Verification before rollout
+
+* In the kit, test direct and packaged registration, existing defaults, mismatched permissions, annotations and
+  approval refusals. An update approval must fail for a deletion under the same name, even with identical input.
+  Cover both profiles in `packagetest.CheckApprovedWrites` and keep `catalogtest.Suggestions` free of effects.
+* In the consumer, move a document to the bin and restore it through the application. Verify its identity,
+  content and history. Refuse deletion when the bin is unavailable, when the item would bypass it, and for
+  infrastructure even with a working bin.
+* Test concurrent edits, revoked access, changed scope and a bin disabled after the final review. Race two
+  identical confirmations and verify one revision and one receipt. Lose the reply to a deletion, resolve the
+  outcome through an authorized read and verify that replay or an update cannot bring the record back.
+
+== Alternatives
+
+* *Treat each revision as additive.* This hides the change to the current record from the host and client.
+* *One switch for destructive writes.* A host approving edits would also admit deletion under the same policy.
+* *Check the revision only during review.* A concurrent change can land between verification and the write.
