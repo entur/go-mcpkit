@@ -832,16 +832,19 @@ func TestTaskWithoutOutcome(t *testing.T) {
 	if r := f.task(methodTaskGet, id); str(r, "status") != "working" || len(f.packs) != packs+1 || f.lastDone().Task != TaskWorking {
 		t.Errorf("pending pack failure on a poll: %s", r.body)
 	}
-	// A panic in Principal: no tool is known yet, and none runs.
-	runs, _, _ := f.counts()
-	recs := len(f.recs)
-	c := taskCall(methodTaskGet, id)
-	c.principal = "panic"
-	if r := f.do(c); r.body != wantInternal || len(f.recs) != recs+1 || f.recs[recs].Tool != "" || f.recs[recs].Value != "principal panic" {
-		t.Errorf("Principal panic on a poll: %s, %+v", r.body, f.recs[recs:])
-	}
-	if n, _, _ := f.counts(); n != runs {
-		t.Error("a poll ran the tool after Principal panicked")
+	// A panic in Principal: no tool is known yet, none runs, and only
+	// Recovered and Request fire.
+	for _, method := range []string{methodTaskGet, methodTaskCancel, methodTaskUpdate} {
+		runs, starts, done := f.counts()
+		recs, reqs := len(f.recs), len(f.reqs)
+		c := taskCall(method, id)
+		c.principal = "panic"
+		if r := f.do(c); r.body != wantInternal || len(f.recs) != recs+1 || f.recs[recs].Tool != "" || f.recs[recs].Value != "principal panic" {
+			t.Errorf("Principal panic on %s: %s, %+v", method, r.body, f.recs[recs:])
+		}
+		if n, s, d := f.counts(); n != runs || s != starts || d != done || !slices.Equal(f.reqs[reqs:], []string{method + " -32603"}) {
+			t.Errorf("Principal panic on %s: runs %d→%d, starts %d→%d, completions %d→%d, requests %q", method, runs, n, starts, s, done, d, f.reqs[reqs:])
+		}
 	}
 }
 

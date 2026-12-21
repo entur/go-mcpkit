@@ -35,9 +35,12 @@ type Observer struct {
 	// Recovered fires when the issuer, a write policy's or package's
 	// Authorize, an approval callback (Principal, TrustClient, Prepare,
 	// Commit), a handler or result packing panicked; the call then answers
-	// the effective fallback text. It also fires for a panic in task
-	// processing (ADR 0007), which answers a JSON-RPC internal error; Tool is
-	// then empty when no tool is known yet.
+	// the effective fallback text, except a run that answers tasks/get, which
+	// answers a JSON-RPC internal error instead (ADR 0007). It also fires for
+	// a panic in task processing, which answers that error too; Tool is then
+	// empty when no tool is known yet. tasks/cancel and tasks/update fire
+	// Request and, on such a panic, Recovered, never Started, Completed or
+	// PackFailed.
 	Recovered func(context.Context, Recovery)
 	// Request fires once for each incoming JSON-RPC call (a request with an
 	// ID), tools/call included, whose dispatch returns, on HTTP or stdio, and
