@@ -207,6 +207,81 @@ func TestHandlerComposition(t *testing.T) {
 	}
 }
 
+// hookWriter is a hook's transparent writer wrapper; it marks each response
+// written through it.
+type hookWriter struct{ http.ResponseWriter }
+
+func (w hookWriter) WriteHeader(code int) {
+	w.Header().Set("X-Hook", "1")
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w hookWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// TestOversizedBody: a body over the configured cap or go-sdk's transport
+// limit answers 413 through every hook, is never dispatched and closes the
+// HTTP/1.1 connection, whichever hook wraps the writer.
+func TestOversizedBody(t *testing.T) {
+	wrap := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { next.ServeHTTP(hookWriter{w}, r) })
+	}
+	open := PublicReadOnly("open data")
+	const call = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	for _, hook := range []struct {
+		name   string
+		access Access
+		set    func(*HTTPOptions)
+	}{
+		{"none", open, nil},
+		{"BeforeMux", open, func(o *HTTPOptions) { o.BeforeMux = wrap }},
+		{"BeforeGuards", open, func(o *HTTPOptions) { o.Routes[0].BeforeGuards = wrap }},
+		{"Protected", Protected(wrap, "staff"), nil},
+		{"AfterLimit", open, func(o *HTTPOptions) { o.Routes[0].AfterLimit = wrap }},
+	} {
+		for _, limit := range []struct {
+			name string
+			cap  int64
+			size int
+		}{{"BodyBytes", 8 << 10, 8<<10 + 1}, {"go-sdk", 8 << 20, mcp.DefaultMaxRequestBodyBytes + 1}} {
+			t.Run(hook.name+"/"+limit.name, func(t *testing.T) {
+				t.Parallel() // each closed connection waits 500 ms in net/http
+				var events int
+				b := New(Options{Observer: Observer{Request: func(context.Context, RequestSummary) { events++ }}})
+				ep, err := b.Endpoint("e", EndpointOptions{Implementation: mcp.Implementation{Name: "e"}, Access: hook.access, Instructions: instructions(t)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				opts := HTTPOptions{Routes: []Route{{Path: "/mcp", Endpoint: ep}}, Limiter: httpguard.NewSubjectLimiter(rate.Inf, 1, time.Minute),
+					Subject: func(context.Context) (string, bool) { return "s", true }, BodyBytes: limit.cap, WriteDeadline: time.Minute}
+				if hook.set != nil {
+					hook.set(&opts)
+				}
+				h, err := b.Handler(opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				srv := httptest.NewServer(h)
+				req, err := http.NewRequest(http.MethodPost, srv.URL+"/mcp", strings.NewReader(strings.Repeat(" ", limit.size-len(call))+call))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+				resp, err := srv.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+				srv.Close() // waits for the handler
+				if resp.StatusCode != http.StatusRequestEntityTooLarge || resp.Proto != "HTTP/1.1" || !resp.Close || events != 0 ||
+					(resp.Header.Get("X-Hook") != "") != (hook.name != "none") {
+					t.Errorf("%s %d, close %v, %d events, X-Hook %q", resp.Proto, resp.StatusCode, resp.Close, events, resp.Header.Get("X-Hook"))
+				}
+			})
+		}
+	}
+}
+
 // TestRequestObserver drives single calls through Handler and checks the one
 // request event each gives, or that it gives none.
 func TestRequestObserver(t *testing.T) {

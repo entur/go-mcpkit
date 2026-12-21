@@ -1039,9 +1039,8 @@ func TestTaskListen(t *testing.T) {
 		t.Errorf("listen without notifications: %s", r.body)
 	}
 	// A body over the cap is still the transport's 413, never dispatched,
-	// and still closes an HTTP/1.1 connection: the configured cap and
-	// go-sdk's 4 MiB limit are both enforced with the route's writer, before
-	// the task writer.
+	// and still closes an HTTP/1.1 connection: the task route adds no limit
+	// and relies on the body cap, at most go-sdk's 4 MiB.
 	overCap := func(f *taskFixture, size int) {
 		t.Helper()
 		reqs := len(f.reqs)

@@ -31,8 +31,8 @@ type Route struct {
 }
 
 // HTTPOptions configure Handler. A ResponseWriter wrapper in any hook must
-// implement Unwrap() http.ResponseWriter, so the write deadline reaches the
-// connection.
+// implement Unwrap() http.ResponseWriter, so the write deadline and the body
+// cap's connection close reach the connection.
 type HTTPOptions struct {
 	// Mux holds the application's routes; Handler adds the MCP routes and
 	// /metrics (nil starts an empty one). A method or host pattern for a route
@@ -51,9 +51,10 @@ type HTTPOptions struct {
 	Limiter *httpguard.SubjectLimiter
 	Subject httpguard.SubjectKey
 	// BodyBytes caps each MCP request body and WriteDeadline replaces the
-	// server's write timeout on MCP routes; both are required. A route to an
-	// endpoint with a task tool needs a cap of at least 8 KiB. Set the
-	// deadline above the platform's request timeout.
+	// server's write timeout on MCP routes; both are required. A cap above
+	// go-sdk's 4 MiB transport limit acts as 4 MiB. A route to an endpoint
+	// with a task tool needs a cap of at least 8 KiB. Set the deadline above
+	// the platform's request timeout.
 	BodyBytes     int64
 	WriteDeadline time.Duration
 	// Guard observations; each may be nil.
@@ -105,8 +106,12 @@ func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 		// responses never carry them, and the only stream, the
 		// subscriptions/listen answer, closes at once; pinning it keeps that
 		// contract independent of the SDK's default (30 s since v1.9.0).
-		// MaxRequestBodyBytes stays zero, go-sdk's default; withExchange
-		// repeats that limit on task routes.
+		// MaxRequestBodyBytes stays zero, go-sdk's default. go-sdk bounds the
+		// body again with the writer it receives, which a hook or the task
+		// route may wrap, and http.MaxBytesReader closes the connection only
+		// through the writer it holds. The body cap, never above that limit,
+		// holds the innermost writer and trips first; go-sdk's reader only
+		// passes its error through.
 		transport := &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, StreamKeepAlive: -1}
 		report := b.observer.Request
 		if report != nil {
@@ -126,7 +131,7 @@ func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 		if ep.access.kind == accessProtected {
 			h = ep.access.auth(opts.Limiter.Middleware(opts.Subject, opts.OnRateLimited, h))
 		}
-		h = httpguard.StreamWriteDeadline(opts.WriteDeadline, opts.OnDeadlineUnsupported, httpguard.LimitBody(opts.BodyBytes, h))
+		h = httpguard.StreamWriteDeadline(opts.WriteDeadline, opts.OnDeadlineUnsupported, httpguard.LimitBody(min(opts.BodyBytes, mcp.DefaultMaxRequestBodyBytes), h))
 		if r.BeforeGuards != nil {
 			h = r.BeforeGuards(h)
 		}
