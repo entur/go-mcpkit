@@ -529,7 +529,6 @@ func TestTaskLifecycle(t *testing.T) {
 	// A tool error is completed too, with the literal inline.
 	f.state["j"] = "gone"
 	r = f.task(methodTaskGet, id)
-	_ = json.Unmarshal(r.result["result"], &inline)
 	if str(r, "status") != "completed" || string(r.result["result"]) != `{"content":[{"type":"text","text":"gone\n[event_id: evt-4]"}],"isError":true}` {
 		t.Errorf("completed tool error: %s", r.body)
 	}
@@ -806,12 +805,15 @@ func TestTaskWithoutOutcome(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			refuse = tc.refuse
 			tc.f.state["j"] = tc.state
-			runs, starts, _ := tc.f.counts()
+			runs, starts, done := tc.f.counts()
 			packs, recs := len(tc.f.packs), len(tc.f.recs)
 			r := tc.f.task(methodTaskGet, id)
-			n, s, _ := tc.f.counts()
-			if r.body != wantInternal || s != starts+1 || (n == runs+1) != tc.ran {
-				t.Errorf("%s: %s; runs %d→%d, starts %d→%d", tc.state, r.body, runs, n, starts, s)
+			ran := 0
+			if tc.ran {
+				ran = 1
+			}
+			if n, s, d := tc.f.counts(); r.body != wantInternal || s != starts+1 || d != done+1 || n != runs+ran {
+				t.Errorf("%s: %s; runs %d→%d, starts %d→%d, completions %d→%d", tc.state, r.body, runs, n, starts, s, done, d)
 			}
 			if d := tc.f.lastDone(); d.Task != TaskUnused || !d.HasOutput {
 				t.Errorf("completion %+v", d)

@@ -523,9 +523,7 @@ func (ep *Endpoint) run(ctx context.Context, c *callee, req *mcp.CallToolRequest
 	if o.pack != nil && obs.PackFailed != nil {
 		obs.PackFailed(ctx, *o.pack)
 	}
-	if o.rec != nil && obs.Recovered != nil {
-		obs.Recovered(ctx, *o.rec)
-	}
+	ep.recovered(ctx, o.rec)
 	if c.check != nil && result.StructuredContent != nil {
 		c.check(result.StructuredContent.(json.RawMessage))
 	}

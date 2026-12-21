@@ -431,7 +431,7 @@ func (ep *Endpoint) answerTask(ctx context.Context, route, method string, req mc
 		Params: &mcp.CallToolParamsRaw{Meta: poll.Params.Meta, Name: h.tool.c.name, Arguments: h.raw}}
 	begin := ep.begin(h.tool.c, call)
 	begin.Poll = true
-	tr := &taskRun{tool: h.tool, raw: h.raw, handle: &h}
+	tr := &taskRun{tool: h.tool, handle: &h}
 	ep.run(context.WithValue(ctx, pollKey{}, h.selector), h.tool.c, call, h.raw, begin, tr)
 	return tr.res, tr.err
 }
@@ -440,11 +440,11 @@ func (ep *Endpoint) answerTask(ctx context.Context, route, method string, req mc
 // packing, and the answer chosen from the run.
 type taskRun struct {
 	tool    *taskTool
-	raw     json.RawMessage // the detached or sealed argument bytes
+	raw     json.RawMessage // creation only: the detached argument bytes
 	binding []byte          // creation only
 	handle  *taskHandle     // a poll only
-	// Set by decide: Pending returned, with its answer.
-	decided  bool
+	// Set by decide: Pending's answer, or its recovered panic. pending stays
+	// false unless Pending returned.
 	selector string
 	pending  bool
 	panicked *Recovery
@@ -462,7 +462,6 @@ func (tr *taskRun) decide(out any) {
 		}
 	}()
 	tr.selector, tr.pending = tr.tool.pending(out)
-	tr.decided = true
 }
 
 // answer chooses the wire answer from the run under task recovery, reports
@@ -488,7 +487,7 @@ func (tr *taskRun) choose(ep *Endpoint, o outcome) TaskStep {
 	}
 	t, now := tr.tool, unixMilli(time.Now())
 	if tr.handle == nil {
-		if o.rec != nil || !tr.decided || !tr.pending || len(tr.selector) > maxSelectorBytes {
+		if o.rec != nil || !tr.pending || len(tr.selector) > maxSelectorBytes {
 			tr.res = o.res
 			return TaskNone
 		}
@@ -503,12 +502,14 @@ func (tr *taskRun) choose(ep *Endpoint, o outcome) TaskStep {
 		TTLMs: int64(min(h.expires-h.issued, math.MaxInt64)), PollIntervalMs: t.poll.Milliseconds()}
 	switch {
 	case o.rec != nil, !o.started, errors.Is(o.err, ErrNoTaskObservation):
-	case o.err != nil, tr.decided && !tr.pending && o.pack == nil:
+	// From here, without a handler error, Pending ran and returned: a panic
+	// in it ended choose above.
+	case o.err != nil, !tr.pending && o.pack == nil:
 		polled.Status = "completed"
 		polled.Result = &inlineResult{Content: o.res.Content, StructuredContent: o.res.StructuredContent, IsError: o.res.IsError}
 		tr.res = polled
 		return TaskCompleted
-	case tr.decided && tr.pending && tr.selector == h.selector:
+	case tr.pending && tr.selector == h.selector:
 		polled.Status = "working"
 		tr.res = polled
 		return TaskWorking
