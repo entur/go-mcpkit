@@ -3,12 +3,11 @@
 // validates its input, renders only failure text frozen at registration and
 // wraps results in the schema-v2 envelope of package output.
 //
-// Tools are read-only by default. An additive write (WriteTool) is served
-// only on purpose: on a Protected endpoint with a WritePolicy, and, for a
-// package, with HostPolicy.AllowWrites. Its annotations say so truthfully. A
-// write declared with Prepare is served only where the WritePolicy has an
-// Approval: each call first has the client confirm its exact content (ADR
-// 0005), a client-attested confirmation, never proof that a person saw it.
+// Tools are read-only by default. A WriteTool requires a Protected endpoint
+// with a WritePolicy and, for a package, HostPolicy.AllowWrites. Updates and
+// recoverable deletions also require explicit permission by name and effect
+// and a Prepare write (ADR 0008). Prepare requires the client to confirm
+// the exact change (ADR 0005). A client can confirm without a person.
 //
 // A module ships a Package and suggests its tools' wording; the host admits
 // it with AddPackage and owns the wording it publishes, through
@@ -33,6 +32,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -131,6 +131,18 @@ type WritePolicy struct {
 	// content before its effect (ADR 0005). Nil keeps ADR 0003's
 	// host-managed mode, where a Prepare write is refused.
 	Approval *Approval
+	// AllowedChanges pins each permitted Update or SoftDelete to its exact
+	// tool name. Omit reads and additive writes. Nil permits neither change.
+	AllowedChanges map[string]WriteEffect
+}
+
+func freezeChanges(changes map[string]WriteEffect) (map[string]WriteEffect, error) {
+	for name, effect := range changes {
+		if name == "" || (effect != Update && effect != SoftDelete) {
+			return nil, fmt.Errorf("AllowedChanges needs a tool name and Update or SoftDelete, got %q: %q", name, effect)
+		}
+	}
+	return maps.Clone(changes), nil
 }
 
 // Endpoint is one MCP server: an SDK server the kit constructs and never
@@ -149,8 +161,9 @@ type Endpoint struct {
 	packages   []string
 	filtered   bool
 	writes     func(context.Context, string) error // nil forbids writes
-	approval   *approvalPolicy                     // nil: no Prepare write
-	implBytes  int                                 // the encoded implementation
+	changes    map[string]WriteEffect
+	approval   *approvalPolicy // nil: no Prepare write
+	implBytes  int             // the encoded implementation
 	// catalog guards records, the committed tools in registration order. It
 	// is not the builder's lock, so Catalog can run inside Admit and
 	// Registered.
@@ -181,11 +194,15 @@ func (b *Builder) Endpoint(name string, opts EndpointOptions) (*Endpoint, error)
 		return fail("writes are served only on a Protected endpoint")
 	}
 	var writes func(context.Context, string) error
+	var changes map[string]WriteEffect
 	var approval *approvalPolicy
 	if opts.Writes != nil {
 		writes = opts.Writes.Authorize
+		var err error
+		if changes, err = freezeChanges(opts.Writes.AllowedChanges); err != nil {
+			return fail(err.Error())
+		}
 		if a := opts.Writes.Approval; a != nil {
-			var err error
 			if approval, err = freezeApproval(a); err != nil {
 				return fail(err.Error())
 			}
@@ -227,7 +244,7 @@ func (b *Builder) Endpoint(name string, opts EndpointOptions) (*Endpoint, error)
 	}
 	ep := &Endpoint{b: b, name: name, access: opts.Access, profile: opts.Profile, schemaText: opts.SchemaText,
 		content: opts.Content, contentOpt: co, server: mcp.NewServer(&impl, so), writes: writes, approval: approval,
-		implBytes: len(implJSON)}
+		changes: changes, implBytes: len(implJSON)}
 	b.endpoints = append(b.endpoints, ep)
 	return ep, nil
 }

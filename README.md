@@ -1,6 +1,6 @@
 # go-mcpkit
 
-Shared Go building blocks for Entur's [Model Context Protocol](https://modelcontextprotocol.io) (MCP) servers: tools whose results all cross one trust boundary, served over stdio or stateless HTTP. Tools are read-only by default; an additive write is served only where a host enables it on purpose.
+Shared Go building blocks for Entur's [Model Context Protocol](https://modelcontextprotocol.io) (MCP) servers: tools whose results all cross one trust boundary, served over stdio or stateless HTTP. Tools are read-only by default. Hosts explicitly enable writes.
 
 **Status:** `v0.1.0`. The API may still change before 1.0.
 
@@ -15,8 +15,9 @@ Every server built with the kit behaves the same on the wire. The normative desc
 - Every successful result is a schema-v2 envelope `{schema_version, event_id, untrusted_data}`; server data lives only below `untrusted_data`.
 - A call that fails inside a registered tool returns one of its fixed error texts, chosen at registration; an error's own text is never rendered. SDK protocol errors (an unknown tool name, say) are JSON-RPC errors.
 - The transport is stateless with JSON responses. Tools by default (prompts, resources and completions are opt-in content), `listChanged: false`, no logging capability, `private` cache scope on every cacheable result.
-- Tools are read-only by default, and their descriptors and schemas are frozen at registration. An additive write (`WriteTool`) is served only on a `Protected` HTTP endpoint with a `WritePolicy` whose authorizer runs on every write call, and, for a package, only with `HostPolicy.AllowWrites` ([ADR 0003](doc/adr/0003-write-tools.adoc)). Its annotations say `readOnlyHint: false`, `destructiveHint: false` and its declared `idempotentHint`. A failed write is never proof that nothing was written.
+- Descriptors and schemas are frozen at registration. A `WriteTool` defaults to `Additive` and requires a `Protected` HTTP endpoint with a `WritePolicy` whose authorizer runs on every write call. Packaged writes also require `HostPolicy.AllowWrites` ([ADR 0003](doc/adr/0003-write-tools.adoc)). A failed write is never proof that nothing was written.
 - A write declared with `Prepare` instead of `Handle` needs approval of its exact content: it is served only on an endpoint whose `WritePolicy` has an `Approval`, and each call first asks the client, through a 2026-07-28 multi-round-trip form elicitation, to confirm the exact review text before the prepared plan commits ([ADR 0005](doc/adr/0005-write-approval.adoc)). This is client-attested confirmation, never proof that a person saw the text.
+- `Update` and `SoftDelete` always require `Prepare` and an exact tool name and effect in `WritePolicy.AllowedChanges`. A packaged tool needs the same entry in `HostPolicy.AllowedChanges`. The host must [check permissions and revisions and store a receipt atomically](doc/contract.md#updates-and-soft-deletes). Deletion requires a working trash bin for application data. Infrastructure deletion and permanent erasure are excluded ([ADR 0008](doc/adr/0008-updates-and-deletes.adoc)).
 - Each endpoint states an access posture and a reason: `Protected` (HTTP behind the application's authentication), `PublicReadOnly`, or `LocalProcess` (stdio only). The zero value is refused.
 - HTTP guards run in a fixed order: panic recovery, security headers, write deadline, body cap, authentication, subject rate limit, transport.
 - `enturauth` makes a `Protected` endpoint an OAuth resource server for one Entur Auth0 issuer; the bearer never reaches a tool handler.
@@ -98,7 +99,7 @@ The skill tells the agent to locate that version with `go list -mod=readonly -m 
 
 | Package | Purpose |
 |---|---|
-| `mcpkit` | Builder, endpoints, read-only tools, additive write tools, tool packages, failure catalogs, instructions, observer, `Handler` |
+| `mcpkit` | Builder, endpoints, read and write tools, tool packages, failure catalogs, instructions, observer, `Handler` |
 | `output` | The schema-v2 envelope, output budgets, failure classes, schema generation |
 | `retrieved` | Normalises and bounds externally authored text before it enters a result |
 | `pagepack` | Packs ordered records into size-bounded pages |

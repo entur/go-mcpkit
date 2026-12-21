@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"unicode"
@@ -42,11 +43,23 @@ type Tool struct {
 	prepare  func(*Endpoint, *packaged) (*prepared, error)
 	short    *string
 	approval bool
+	write    *mcp.Tool
+	change   WriteEffect
 }
 
 // RequiresApproval reports whether t is a write declared with Prepare, which
 // registers only on an endpoint whose WritePolicy has Approval.
 func (t Tool) RequiresApproval() bool { return t.approval }
+
+// Change reports a declared update or deletion before registration.
+// Reads and additive writes return an empty name and Additive.
+// Hosts must choose their own permissions independently of this declaration.
+func (t Tool) Change() (string, WriteEffect) {
+	if t.write == nil || t.change == Additive {
+		return "", Additive
+	}
+	return t.write.Name, t.change
+}
 
 // Read declares a typed tool. Its payload must not declare a top-level
 // event_id: the envelope's event_id is the host's.
@@ -60,13 +73,13 @@ func Projected(t ProjectedTool) Tool {
 	return Tool{prepare: func(ep *Endpoint, pk *packaged) (*prepared, error) { return prepareProjected(ep, t, pk) }}
 }
 
-// Write declares a typed additive write. Its payload must not declare a
+// Write declares a typed write. Its payload must not declare a
 // top-level event_id: the envelope's event_id is the host's. A package with a
 // write registers only on an endpoint with a WritePolicy and with
-// HostPolicy.AllowWrites.
+// HostPolicy.AllowWrites. Updates and deletions need both AllowedChanges entries.
 func Write[I, O any](t WriteTool[I, O]) Tool {
 	return Tool{prepare: func(ep *Endpoint, pk *packaged) (*prepared, error) { return prepareWrite(ep, t, pk) },
-		approval: t.Prepare != nil}
+		approval: t.Prepare != nil, write: t.Tool, change: t.Effect}
 }
 
 // WithShortDescription returns a copy that uses text on a ProfileM365
@@ -86,6 +99,8 @@ type ToolInfo struct {
 	Output                   output.Policy
 	// ReadOnly is false for a write.
 	ReadOnly bool
+	// Effect is the declared write effect. Ignore it when ReadOnly is true.
+	Effect WriteEffect
 	// Idempotent is a write's declared promise; for a read, the descriptor's
 	// own idempotentHint.
 	Idempotent bool
@@ -125,6 +140,10 @@ type HostPolicy struct {
 	// AllowWrites admits a package that declares a write; false refuses the
 	// whole package. The endpoint must also have a WritePolicy.
 	AllowWrites bool
+	// AllowedChanges pins each Update or SoftDelete to its exact tool name
+	// in this package. Both this policy and WritePolicy must permit it.
+	// A name absent from the package rejects the entire package.
+	AllowedChanges map[string]WriteEffect
 	// Wording holds the host's wording for the package's tools, keyed by
 	// exact tool name. A key that names no tool of the package, or an entry
 	// whose Based is missing, malformed or not the pin of the tool's current
@@ -191,6 +210,10 @@ func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error {
 	}
 	pk := &packaged{info: PackageInfo{Name: p.Name, Owner: p.Owner}, authorize: h.Authorize, host: host, fallback: h.Fallback}
 
+	changes, err := freezeChanges(h.AllowedChanges)
+	if err != nil {
+		return fail("host %v", err)
+	}
 	words := copyWordings(h.Wording)
 
 	batch := make([]*prepared, 0, len(tools))
@@ -217,6 +240,10 @@ func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error {
 		if slices.ContainsFunc(batch, func(o *prepared) bool { return o.desc.Name == d.Name }) {
 			return toolError(d, errors.New("declared twice in the package"))
 		}
+		if changes[d.Name] != x.effect.change {
+			return toolError(d, errors.New("declared effect does not match HostPolicy.AllowedChanges"))
+		}
+		delete(changes, d.Name)
 		src := ToolWording{Title: d.Title, Description: d.Description, Short: t.short}.clone()
 		based := wordingPin(p.Name, d.Name, src)
 		w, reviewed := words[d.Name]
@@ -228,9 +255,13 @@ func (ep *Endpoint) AddPackage(p Package, h HostPolicy) error {
 		x.review = review{info: pk.info, suggested: src, effective: eff, based: based}
 		batch = append(batch, x)
 		infos = append(infos, ToolInfo{Name: d.Name, Title: d.Title, Description: d.Description, Output: x.policy,
-			ReadOnly: !x.effect.write, Idempotent: d.Annotations.IdempotentHint, RequiresApproval: x.effect.approval,
-			OpenWorld: d.Annotations.OpenWorldHint == nil || *d.Annotations.OpenWorldHint,
-			Suggested: src.clone(), Effective: eff.clone(), Based: based})
+			ReadOnly: !x.effect.write, Effect: x.effect.change, RequiresApproval: x.effect.approval,
+			Idempotent: d.Annotations.IdempotentHint,
+			OpenWorld:  d.Annotations.OpenWorldHint == nil || *d.Annotations.OpenWorldHint,
+			Suggested:  src.clone(), Effective: eff.clone(), Based: based})
+	}
+	if len(changes) != 0 {
+		return fail("HostPolicy.AllowedChanges names no tool of this package: %q", slices.Sorted(maps.Keys(changes)))
 	}
 	if keys := words.unknown(batch); keys != nil {
 		return fail("wording names no tool of this package: %q", keys)

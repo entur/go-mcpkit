@@ -51,7 +51,8 @@ type ApprovedCase struct {
 // successful approved case, it also probes a legacy request, a decline, a
 // tampered state and a crossed answer on separately built packages, so the
 // cases' fake sinks never see them; every probe must answer the matching
-// literal. makePackage builds a fresh package for each endpoint.
+// literal. makePackage builds a fresh package for each endpoint. Both test
+// profiles admit the same declared updates and soft deletes by name.
 func CheckApprovedWrites(t *testing.T, makePackage func(testing.TB) mcpkit.Package, cases []ApprovedCase) {
 	t.Helper()
 	for _, err := range runApproved(t, makePackage, cases) {
@@ -101,11 +102,22 @@ func serveApproved(t testing.TB, makePackage func(testing.TB) mcpkit.Package) (*
 		name    string
 		profile mcpkit.Profile
 	}{{"default", mcpkit.ProfileDefault}, {"m365", mcpkit.ProfileM365}} {
+		p := makePackage(t)
+		// Pin both profiles to the first package's effects. Registration
+		// rejects a factory that changes an effect under the same name.
+		if pr.profile == mcpkit.ProfileDefault {
+			host.AllowedChanges = make(map[string]mcpkit.WriteEffect)
+			for _, tool := range p.Tools {
+				if name, effect := tool.Change(); effect != mcpkit.Additive {
+					host.AllowedChanges[name] = effect
+				}
+			}
+		}
 		ep, err := b.Endpoint(pr.name, mcpkit.EndpointOptions{Implementation: mcp.Implementation{Name: "packagetest", Version: "0"},
 			Access: mcpkit.Protected(passThrough, "package test: every request is admitted"), Instructions: rule, Profile: pr.profile,
-			Writes: &mcpkit.WritePolicy{Authorize: allow, Approval: approvalPolicy()}})
+			Writes: &mcpkit.WritePolicy{Authorize: allow, Approval: approvalPolicy(), AllowedChanges: host.AllowedChanges}})
 		if err == nil {
-			err = ep.AddPackage(makePackage(t), host)
+			err = ep.AddPackage(p, host)
 		}
 		if err != nil {
 			return nil, err
