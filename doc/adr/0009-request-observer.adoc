@@ -44,8 +44,9 @@ Go's `http.MaxBytesReader` checks a private interface on the writer without unwr
 
 	// Request fires once for each incoming JSON-RPC call (a request with an
 	// ID), tools/call included, whose dispatch returns, on HTTP or stdio, and
-	// once for a single HTTP call that ends without dispatch. It runs on the
-	// dispatch or the HTTP goroutine.
+	// once for a single HTTP call the SDK summarised, if the transport returns
+	// normally without dispatching it. It runs on the dispatch or the HTTP
+	// goroutine.
 	Request func(context.Context, RequestSummary)
 
 // RequestSummary describes one incoming call. It reports what dispatch
@@ -166,7 +167,7 @@ The tests pin:
 * the fallback emitting only for a call that dispatch never claimed;
 * no event for a guard refusal, a notification or a malformed body;
 * the routed context reaching both emitters;
-* a dispatched call over stdio;
+* a dispatched call without HTTP (the in-memory transport, the path stdio takes);
 * the bounded labels.
 
 `TestHandlerComposition` keeps its trace, and confirms the record is invisible to every hook. The race detector

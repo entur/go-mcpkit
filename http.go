@@ -108,7 +108,6 @@ func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 			transport.OnRequestSummary = recordCall
 		}
 		var h http.Handler = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return ep.server }, transport)
-		// Request observation directly around the transport (ADR 0009).
 		if report != nil {
 			h = observeUndispatched(ep.name, report, h)
 		}

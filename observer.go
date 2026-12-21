@@ -39,8 +39,9 @@ type Observer struct {
 	Recovered func(context.Context, Recovery)
 	// Request fires once for each incoming JSON-RPC call (a request with an
 	// ID), tools/call included, whose dispatch returns, on HTTP or stdio, and
-	// once for a single HTTP call that ends without dispatch. It runs on the
-	// dispatch or the HTTP goroutine.
+	// once for a single HTTP call the SDK summarised, if the transport returns
+	// normally without dispatching it. It runs on the dispatch or the HTTP
+	// goroutine.
 	Request func(context.Context, RequestSummary)
 }
 
@@ -161,7 +162,8 @@ func (ep *Endpoint) observeRequests(next mcp.MethodHandler) mcp.MethodHandler {
 			}
 		}
 		res, err := next(ctx, method, req)
-		report(ctx, RequestSummary{Endpoint: ep.name, Method: requestMethod(method), Outcome: requestOutcome(res, err), Duration: time.Since(start)})
+		elapsed := time.Since(start)
+		report(ctx, RequestSummary{Endpoint: ep.name, Method: requestMethod(method), Outcome: requestOutcome(res, err), Duration: elapsed})
 		return res, err
 	}
 }
@@ -169,7 +171,7 @@ func (ep *Endpoint) observeRequests(next mcp.MethodHandler) mcp.MethodHandler {
 // recordCall is the transport's request summary: it records a single call
 // for dispatch to claim and never reports.
 func recordCall(ctx context.Context, s mcp.StreamableHTTPRequestSummary) {
-	if s.IsNotification || s.IsResponse || !s.RequestID.IsValid() {
+	if !s.RequestID.IsValid() {
 		return
 	}
 	if rec, ok := ctx.Value(requestRecordKey{}).(*requestRecord); ok {
