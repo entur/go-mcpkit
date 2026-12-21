@@ -58,7 +58,8 @@ type RequestSummary struct {
 	// Method is one of the call methods the kit serves, or "unknown".
 	Method string
 	// Outcome is "result", "undispatched", one of the JSON-RPC error codes
-	// "-32700", "-32600", "-32601", "-32602" or "-32603", or "other_error".
+	// "-32700", "-32600", "-32601", "-32602", "-32603", "-32020" or
+	// "-32021", or "other_error".
 	Outcome string
 	// Duration runs from the SDK's summary of a single HTTP call, or from
 	// dispatch entry otherwise, to dispatch return or, for an undispatched
@@ -68,14 +69,15 @@ type RequestSummary struct {
 ----
 
 `Endpoint` is the configured endpoint name, and `Method` and `Outcome` are bounded and set by the server. A host can use
-all three as metric labels as they are: the 15 call methods plus `unknown` and the eight outcomes give at most 16 × 8
+all three as metric labels as they are: the 18 call methods plus `unknown` and the ten outcomes give at most 19 × 10
 combinations per endpoint.
 
 === Method
 
 `Method` is one of `initialize`, `ping`, `server/discover`, `tools/list`, `tools/call`, `prompts/list`,
 `prompts/get`, `resources/list`, `resources/templates/list`, `resources/read`, `resources/subscribe`,
-`resources/unsubscribe`, `completion/complete`, `logging/setLevel` and `subscriptions/listen`. Every other spelling
+`resources/unsubscribe`, `completion/complete`, `logging/setLevel`, `subscriptions/listen`, and ADR 0007's
+`tasks/get`, `tasks/cancel` and `tasks/update`. Every other spelling
 is `unknown`, including a method the SDK adds later. The match is exact and case-sensitive. Client text never
 reaches the summary.
 
@@ -83,13 +85,13 @@ reaches the summary.
 
 The error is classified first, because the SDK returns a typed nil result beside an error (an unknown tool does):
 
-* A non-nil error: `errors.As` finds a `*jsonrpc.Error` in its chain. One of the five standard codes is reported as
-  its decimal string. Any other code, `0` included, is `other_error`. Codes are not reported raw: through the
+* A non-nil error: `errors.As` finds a `*jsonrpc.Error` in its chain. One of the five standard codes, or ADR 0007's
+  `-32020` and `-32021`, is reported as its decimal string. Any other code, `0` included, is `other_error`. Codes are not reported raw: through the
   SDK's multi-round-trip loop, a peer's reply can carry its own error code out of dispatch. An error without a code
   is `-32603`, as the SDK answers it by default.
 * A nil error: a nil result is `-32603`, and any other result is `result`. A tool call answered with
-  `isError: true`, an approval challenge and a failure text are all results, because the tool boundary answers each
-  of them as a result. `Completed` describes them.
+  `isError: true`, an approval challenge, a failure text, a task answer and a task acknowledgement are all results,
+  because each is answered as a result. `Completed` describes the tool runs among them.
 * `undispatched`: a single HTTP call the SDK summarised ended without entering dispatch, because the SDK refused it or
   the client cancelled it before it was admitted. No response or error code is implied (see Context).
 
@@ -101,9 +103,9 @@ missing or empty one. A name that does not decode never reaches dispatch.
 Each call has exactly one emitter.
 
 . *M*, the receiving middleware, is installed once per endpoint when the builder seals, after the endpoint's content
-  is installed. It is therefore the outermost middleware. It encloses the catalog filter, content middleware and the
-  SDK's multi-round-trip loop, so an internal retry still gives one event, and a refusal by the filter or by content
-  middleware counts as dispatched. A request without a valid ID, such as a notification, passes through M: it
+  and ADR 0007's task middleware are installed. It is therefore the outermost middleware. It encloses task processing,
+  the catalog filter, content middleware and the SDK's multi-round-trip loop, so an internal retry still gives one
+  event, and a refusal by the filter or by content middleware counts as dispatched. A request without a valid ID, such as a notification, passes through M: it
   calls `next` once and returns its pair unchanged, with no event and no claim. For a call, M calls `next` once,
   emits after it returns normally, and returns the pair unchanged.
 . *S*, `OnRequestSummary`, is set on the locked transport options. For one call with a valid ID, it stores the
@@ -182,7 +184,7 @@ covers the record.
 * The method list and the ownership rule depend on go-sdk v1.9.0: the transport's summary order, outermost
   middleware, and the session drain before `ServeHTTP` returns. Recheck them on every SDK upgrade. A method the SDK
   adds is reported as `unknown` until the list grows.
-* The 15 methods, `unknown` and the 8 outcomes are part of the observer contract. Changing either is a change to this ADR.
+* The 18 methods, `unknown` and the 10 outcomes are part of the observer contract. Changing either is a change to this ADR.
 
 == Alternatives
 

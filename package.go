@@ -62,9 +62,15 @@ func (t Tool) Change() (string, WriteEffect) {
 }
 
 // Read declares a typed tool. Its payload must not declare a top-level
-// event_id: the envelope's event_id is the host's.
+// event_id: the envelope's event_id is the host's. A tool with a task policy
+// refuses its whole package, before admission.
 func Read[I, O any](t ReadTool[I, O]) Tool {
-	return Tool{prepare: func(ep *Endpoint, pk *packaged) (*prepared, error) { return prepareRead(ep, t, pk) }}
+	return Tool{prepare: func(ep *Endpoint, pk *packaged) (*prepared, error) {
+		if t.Task != nil {
+			return nil, toolError(t.Tool, errors.New("a packaged tool cannot declare a task policy"))
+		}
+		return prepareRead(ep, t, pk)
+	}}
 }
 
 // Projected declares a projected tool. Its DataSchema must not declare a
