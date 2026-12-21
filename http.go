@@ -105,6 +105,8 @@ func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 		// responses never carry them, and the only stream, the
 		// subscriptions/listen answer, closes at once; pinning it keeps that
 		// contract independent of the SDK's default (30 s since v1.9.0).
+		// MaxRequestBodyBytes stays zero, go-sdk's default; withExchange
+		// repeats that limit on task routes.
 		transport := &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, StreamKeepAlive: -1}
 		report := b.observer.Request
 		if report != nil {

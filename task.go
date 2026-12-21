@@ -698,7 +698,13 @@ func withExchange(ep *Endpoint, next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		x := &taskExchange{ReadCloser: r.Body}
+		// go-sdk bounds the body again at MaxRequestBodyBytes, with the writer
+		// it receives; http.MaxBytesReader has the server close the connection
+		// only through the writer it holds, which taskWriter cannot forward.
+		// So the same limit is set here first with the original writer, and
+		// go-sdk's reader passes its error through. The limit follows the
+		// transport option, which Handler leaves at zero: go-sdk's default.
+		x := &taskExchange{ReadCloser: http.MaxBytesReader(w, r.Body, mcp.DefaultMaxRequestBodyBytes)}
 		r = r.WithContext(context.WithValue(r.Context(), taskExchangeKey{}, x))
 		r.Body = x
 		next.ServeHTTP(&taskWriter{ResponseWriter: w, x: x}, r)

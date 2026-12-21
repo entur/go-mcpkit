@@ -91,6 +91,7 @@ type taskConfig struct {
 	plain    bool // watch has no task policy; spare does
 	ttl      time.Duration
 	issue    func(context.Context, Start) (string, error)
+	body     int64 // the body cap; 8 KiB when zero
 }
 
 // seenRun is what one handler run saw.
@@ -179,7 +180,7 @@ func newTaskFixture(t *testing.T, cfg taskConfig) *taskFixture {
 		routes = append(routes, Route{Path: path, Endpoint: ep})
 	}
 	if f.h, err = b.Handler(HTTPOptions{Routes: routes, Limiter: httpguard.NewSubjectLimiter(rate.Inf, 1, time.Minute),
-		Subject: func(context.Context) (string, bool) { return "s", true }, BodyBytes: minTaskBody, WriteDeadline: time.Minute}); err != nil {
+		Subject: func(context.Context) (string, bool) { return "s", true }, BodyBytes: cmp.Or(cfg.body, minTaskBody), WriteDeadline: time.Minute}); err != nil {
 		t.Fatal(err)
 	}
 	return f
@@ -1038,37 +1039,42 @@ func TestTaskListen(t *testing.T) {
 		t.Errorf("listen without notifications: %s", r.body)
 	}
 	// A body over the cap is still the transport's 413, never dispatched,
-	// and still closes an HTTP/1.1 connection: the task route's writer sits
-	// inside the body cap.
-	reqs := len(f.reqs)
-	body := mustJSON(map[string]any{"jsonrpc": "2.0", "id": 7, "method": "subscriptions/listen",
-		"params": withMeta(map[string]any{"notifications": ids}, taskRevision, map[string]any{})})
-	srv := httptest.NewServer(f.h)
-	req, err := http.NewRequest(http.MethodPost, srv.URL+"/mcp", bytes.NewReader(append(bytes.Repeat([]byte(" "), minTaskBody), body...)))
-	if err != nil {
-		t.Fatal(err)
+	// and still closes an HTTP/1.1 connection: every body cap holds the
+	// original writer, go-sdk's own 4 MiB one too.
+	overCap := func(f *taskFixture, size int) {
+		t.Helper()
+		reqs := len(f.reqs)
+		body := mustJSON(map[string]any{"jsonrpc": "2.0", "id": 7, "method": "subscriptions/listen",
+			"params": withMeta(map[string]any{"notifications": ids}, taskRevision, map[string]any{})})
+		srv := httptest.NewServer(f.h)
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/mcp", bytes.NewReader(append(bytes.Repeat([]byte(" "), size-len(body)), body...)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Mcp-Protocol-Version", taskRevision)
+		req.Header.Set("Mcp-Method", "subscriptions/listen")
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		srv.Close() // waits for the handler
+		if resp.StatusCode != http.StatusRequestEntityTooLarge || resp.Proto != "HTTP/1.1" || !resp.Close || len(f.reqs) != reqs {
+			t.Errorf("%d bytes: %s %d, close %v, events %q", size, resp.Proto, resp.StatusCode, resp.Close, f.reqs[reqs:])
+		}
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("Mcp-Protocol-Version", taskRevision)
-	req.Header.Set("Mcp-Method", "subscriptions/listen")
-	resp, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	srv.Close() // waits for the handler
-	if resp.StatusCode != http.StatusRequestEntityTooLarge || resp.Proto != "HTTP/1.1" || !resp.Close || len(f.reqs) != reqs {
-		t.Errorf("over the cap: %s %d, close %v, events %q", resp.Proto, resp.StatusCode, resp.Close, f.reqs[reqs:])
-	}
+	overCap(f, minTaskBody+1)
+	overCap(newTaskFixture(t, taskConfig{body: 8 << 20}), mcp.DefaultMaxRequestBodyBytes+1)
 	if want := []string{"subscriptions/listen -32021", "subscriptions/listen result"}; !slices.Equal(f.reqs[:2], want) {
 		t.Errorf("request events %q", f.reqs)
 	}
 
 	// Each member of a batch is checked on its own: the first is
 	// acknowledged, the second, naming task IDs, refused.
-	reqs = len(f.reqs)
-	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`[`+
+	reqs := len(f.reqs)
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`[`+
 		`{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"notifications":{}}},`+
 		`{"jsonrpc":"2.0","id":2,"method":"subscriptions/listen","params":{"notifications":{"taskIds":["sample"]}}}]`))
 	req.Header.Set("Content-Type", "application/json")
