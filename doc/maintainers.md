@@ -4,11 +4,13 @@ Operations, CI and release material for the people who run this repository. User
 
 ## CI and required checks
 
-| Workflow | Jobs | When |
-|---|---|---|
-| `ci.yml` | `test (floor)`, `test (stable)`, `test-386`, `lint`, `vuln`, `fuzz`, `zizmor` | pull requests, pushes to `main`, weekly |
-| `codeql.yml` | `CodeQL (go)`, `CodeQL (actions)` on the release-please pull request; the shared code-scan workflow on the release commit on `main` and on demand from `main` | once per release |
-| `release.yml` | release-please, `verify-module` | pushes to `main` |
+| Workflow | Jobs | When | Required to merge into `main` |
+|---|---|---|---|
+| [ci.yml](../.github/workflows/ci.yml) | `test (floor)`, `test (stable)`, `test-386`, `lint`, `vuln`, `zizmor` | Pull requests, pushes to `main`, weekly | Yes |
+| [ci.yml](../.github/workflows/ci.yml) | `fuzz` | Pull requests, pushes to `main`, weekly | No |
+| [codeql.yml](../.github/workflows/codeql.yml) | `CodeQL (go)`, `CodeQL (actions)` | Release-please pull requests | No |
+| [codeql.yml](../.github/workflows/codeql.yml) | Shared code scan | Release commits on `main` and manual runs from `main` | No |
+| [release.yml](../.github/workflows/release.yml) | `release-please`, then `verify-module` if a release was created | Pushes to `main` | No |
 
 `test (floor)` runs the exact Go version in `go.mod`'s `go` directive, and `test (stable)` the latest Go release. The weekly run refreshes the vulnerability data. `fuzz` runs the `enturauth` token parser's fuzz target for 20 s.
 
@@ -51,7 +53,7 @@ This was not run against GitHub from this repository; confirm that the first rel
 
 The repository is configured to this policy. Its current state is tracked by the owning team, not in this file.
 
-- **`main`:** pull requests with code-owner review and approval of the latest push, squash merge, linear history, signed commits, the CI checks above as required checks (CodeQL is not one; it runs once per release), no force pushes or deletion.
+- The [rules for `main`](https://github.com/entur/go-mcpkit/rules?ref=refs%2Fheads%2Fmain) require a pull request, code-owner review, approval of the latest push and the [six required CI checks](#ci-and-required-checks). Commits must be signed and merges must use squash to keep history linear. Force pushes and deletion are blocked.
 - **`v*` tags:** no updates, deletions or force pushes; immutable releases.
 - **Actions:** read-only default token, approval for fork pull request workflows, actions pinned to full-length SHAs.
 - **Security features:** private vulnerability reporting, Dependabot alerts and security updates, secret scanning and push protection.
