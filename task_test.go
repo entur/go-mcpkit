@@ -1068,4 +1068,47 @@ func TestTaskListen(t *testing.T) {
 	if want := []string{"subscriptions/listen -32021", "subscriptions/listen result"}; !slices.Equal(f.reqs[:2], want) {
 		t.Errorf("request events %q", f.reqs)
 	}
+
+	// Each member of a batch is checked on its own: the first is
+	// acknowledged, the second, naming task IDs, refused.
+	reqs = len(f.reqs)
+	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`[`+
+		`{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"notifications":{}}},`+
+		`{"jsonrpc":"2.0","id":2,"method":"subscriptions/listen","params":{"notifications":{"taskIds":["sample"]}}}]`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Mcp-Protocol-Version", "2025-03-26")
+	rec = httptest.NewRecorder()
+	f.h.ServeHTTP(rec, req)
+	answers := map[string]string{}
+	for line := range strings.Lines(rec.Body.String()) {
+		data, ok := strings.CutPrefix(strings.TrimSpace(line), "data: ")
+		var msg struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				Meta map[string]json.RawMessage `json:"_meta"`
+			} `json:"params"`
+			Result json.RawMessage `json:"result"`
+			Error  json.RawMessage `json:"error"`
+		}
+		if !ok || json.Unmarshal([]byte(data), &msg) != nil {
+			continue
+		}
+		switch {
+		case msg.Method == "notifications/subscriptions/acknowledged":
+			answers["ack "+string(msg.Params.Meta[mcp.MetaKeySubscriptionID])] = "ack"
+		case msg.Error != nil:
+			answers[string(msg.ID)] = string(msg.Error)
+		default:
+			answers[string(msg.ID)] = "result"
+		}
+	}
+	if want := map[string]string{"ack 1": "ack", "1": "result",
+		"2": `{"code":-32021,"message":"Missing required client capability","data":` + wantRequired + `}`}; !maps.Equal(answers, want) {
+		t.Errorf("batch: %v\n%s", answers, rec.Body)
+	}
+	if got := slices.Sorted(slices.Values(f.reqs[reqs:])); !slices.Equal(got, []string{"subscriptions/listen -32021", "subscriptions/listen result"}) {
+		t.Errorf("batch request events %q", got)
+	}
 }

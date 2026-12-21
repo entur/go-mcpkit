@@ -628,11 +628,15 @@ func listenRefusal(ctx context.Context, req mcp.Request) error {
 	if c == nil || declares(req) {
 		return nil
 	}
-	msgs := []json.RawMessage{c.data}
+	// A batch decodes into a fresh slice: decoding into one that holds
+	// c.data would overwrite the copy the batch's other members read.
+	var msgs []json.RawMessage
 	if body := bytes.TrimLeft(c.data, " \t\r\n"); len(body) > 0 && body[0] == '[' {
 		if json.Unmarshal(body, &msgs) != nil {
 			return nil
 		}
+	} else {
+		msgs = []json.RawMessage{c.data}
 	}
 	for _, m := range msgs {
 		msg, err := jsonrpc.DecodeMessage(m)
