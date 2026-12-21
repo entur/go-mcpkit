@@ -3,11 +3,13 @@ package mcpkit
 import (
 	"bytes"
 	"cmp"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -91,7 +93,8 @@ type taskConfig struct {
 	plain    bool // watch has no task policy; spare does
 	ttl      time.Duration
 	issue    func(context.Context, Start) (string, error)
-	body     int64 // the body cap; 8 KiB when zero
+	body     int64                           // the body cap; 8 KiB when zero
+	after    func(http.Handler) http.Handler // each route's AfterLimit hook
 }
 
 // seenRun is what one handler run saw.
@@ -177,7 +180,7 @@ func newTaskFixture(t *testing.T, cfg taskConfig) *taskFixture {
 	*task = TaskPolicy[watchOut]{} // the registration keeps its own copy
 	var routes []Route
 	for _, path := range or2(cfg.routes, []string{"/mcp"}) {
-		routes = append(routes, Route{Path: path, Endpoint: ep})
+		routes = append(routes, Route{Path: path, Endpoint: ep, AfterLimit: cfg.after})
 	}
 	if f.h, err = b.Handler(HTTPOptions{Routes: routes, Limiter: httpguard.NewSubjectLimiter(rate.Inf, 1, time.Minute),
 		Subject: func(context.Context) (string, bool) { return "s", true }, BodyBytes: cmp.Or(cfg.body, minTaskBody), WriteDeadline: time.Minute}); err != nil {
@@ -1005,6 +1008,33 @@ func TestTaskBodyCap(t *testing.T) {
 	}
 }
 
+// TestTaskInflatedBody: a body a hook inflates past go-sdk's 4 MiB limit is
+// still the transport's 413, never dispatched, and closes an HTTP/1.1
+// connection on a task route.
+func TestTaskInflatedBody(t *testing.T) {
+	gunzip := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			z, err := gzip.NewReader(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			r.Body = z
+			next.ServeHTTP(w, r)
+		})
+	}
+	f := newTaskFixture(t, taskConfig{body: 8 << 20, after: gunzip})
+	const call = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	var body bytes.Buffer
+	z := gzip.NewWriter(&body)
+	_, _ = io.WriteString(z, strings.Repeat(" ", mcp.DefaultMaxRequestBodyBytes+1-len(call))+call)
+	_ = z.Close()
+	postTooLarge(t, f.h, body.Bytes(), nil)
+	if len(f.reqs) != 0 {
+		t.Errorf("events %q", f.reqs)
+	}
+}
+
 func sameJSON(got json.RawMessage, want string) bool {
 	var a, b any
 	return json.Unmarshal(got, &a) == nil && json.Unmarshal([]byte(want), &b) == nil && reflect.DeepEqual(a, b)
@@ -1038,31 +1068,18 @@ func TestTaskListen(t *testing.T) {
 	if r := listen(map[string]any{}, nil); r.err == nil || r.err.Code != jsonrpc.CodeInvalidParams {
 		t.Errorf("listen without notifications: %s", r.body)
 	}
-	// A body over the cap is still the transport's 413, never dispatched,
-	// and still closes an HTTP/1.1 connection: the task route adds no limit
-	// and relies on the body cap, at most go-sdk's 4 MiB.
+	// A body over the cap or go-sdk's 4 MiB is still the transport's 413,
+	// never dispatched, and still closes an HTTP/1.1 connection: the task
+	// route adds no limit and relies on the body caps.
 	overCap := func(f *taskFixture, size int) {
 		t.Helper()
 		reqs := len(f.reqs)
 		body := mustJSON(map[string]any{"jsonrpc": "2.0", "id": 7, "method": "subscriptions/listen",
 			"params": withMeta(map[string]any{"notifications": ids}, taskRevision, map[string]any{})})
-		srv := httptest.NewServer(f.h)
-		req, err := http.NewRequest(http.MethodPost, srv.URL+"/mcp", bytes.NewReader(append(bytes.Repeat([]byte(" "), size-len(body)), body...)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		req.Header.Set("Mcp-Protocol-Version", taskRevision)
-		req.Header.Set("Mcp-Method", "subscriptions/listen")
-		resp, err := srv.Client().Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = resp.Body.Close()
-		srv.Close() // waits for the handler
-		if resp.StatusCode != http.StatusRequestEntityTooLarge || resp.Proto != "HTTP/1.1" || !resp.Close || len(f.reqs) != reqs {
-			t.Errorf("%d bytes: %s %d, close %v, events %q", size, resp.Proto, resp.StatusCode, resp.Close, f.reqs[reqs:])
+		postTooLarge(t, f.h, append(bytes.Repeat([]byte(" "), size-len(body)), body...),
+			http.Header{"Mcp-Protocol-Version": {taskRevision}, "Mcp-Method": {"subscriptions/listen"}})
+		if len(f.reqs) != reqs {
+			t.Errorf("%d bytes: events %q", size, f.reqs[reqs:])
 		}
 	}
 	overCap(f, minTaskBody+1)

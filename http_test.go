@@ -1,6 +1,7 @@
 package mcpkit
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -218,6 +219,33 @@ func (w hookWriter) WriteHeader(code int) {
 
 func (w hookWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// postTooLarge posts body with header to /mcp on a real HTTP/1.1 server
+// running h, waits for the handler, and fails unless the answer is a 413 that
+// closes the connection. It returns the answer's header.
+func postTooLarge(t *testing.T, h http.Handler, body []byte, header http.Header) http.Header {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/mcp", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	for k, v := range header {
+		req.Header[k] = v
+	}
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	srv.Close() // waits for the handler
+	if resp.StatusCode != http.StatusRequestEntityTooLarge || resp.Proto != "HTTP/1.1" || !resp.Close {
+		t.Errorf("%d bytes: %s %d, close %v", len(body), resp.Proto, resp.StatusCode, resp.Close)
+	}
+	return resp.Header
+}
+
 // TestOversizedBody: a body over the configured cap or go-sdk's transport
 // limit answers 413 through every hook, is never dispatched and closes the
 // HTTP/1.1 connection, whichever hook wraps the writer.
@@ -260,25 +288,35 @@ func TestOversizedBody(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				srv := httptest.NewServer(h)
-				req, err := http.NewRequest(http.MethodPost, srv.URL+"/mcp", strings.NewReader(strings.Repeat(" ", limit.size-len(call))+call))
-				if err != nil {
-					t.Fatal(err)
-				}
-				req.Header.Set("Content-Type", "application/json")
-				req.Header.Set("Accept", "application/json, text/event-stream")
-				resp, err := srv.Client().Do(req)
-				if err != nil {
-					t.Fatal(err)
-				}
-				_ = resp.Body.Close()
-				srv.Close() // waits for the handler
-				if resp.StatusCode != http.StatusRequestEntityTooLarge || resp.Proto != "HTTP/1.1" || !resp.Close || events != 0 ||
-					(resp.Header.Get("X-Hook") != "") != (hook.name != "none") {
-					t.Errorf("%s %d, close %v, %d events, X-Hook %q", resp.Proto, resp.StatusCode, resp.Close, events, resp.Header.Get("X-Hook"))
+				got := postTooLarge(t, h, []byte(strings.Repeat(" ", limit.size-len(call))+call), nil)
+				if events != 0 || (got.Get("X-Hook") != "") != (hook.name != "none") {
+					t.Errorf("%d events, X-Hook %q", events, got.Get("X-Hook"))
 				}
 			})
 		}
+	}
+}
+
+// TestHookReadsWholeBody: with BodyBytes above go-sdk's 4 MiB limit, a hook
+// after authentication reads a body past that limit whole.
+func TestHookReadsWholeBody(t *testing.T) {
+	var n int64
+	var readErr error
+	read := func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { n, readErr = io.Copy(io.Discard, r.Body) })
+	}
+	b := New(Options{})
+	ep, err := b.Endpoint("e", EndpointOptions{Implementation: mcp.Implementation{Name: "e"}, Access: PublicReadOnly("open data"), Instructions: instructions(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := b.Handler(HTTPOptions{Routes: []Route{{Path: "/mcp", Endpoint: ep, AfterLimit: read}}, BodyBytes: 8 << 20, WriteDeadline: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(make([]byte, mcp.DefaultMaxRequestBodyBytes+1))))
+	if n != mcp.DefaultMaxRequestBodyBytes+1 || readErr != nil {
+		t.Errorf("the hook read %d bytes, %v; want %d", n, readErr, mcp.DefaultMaxRequestBodyBytes+1)
 	}
 }
 
