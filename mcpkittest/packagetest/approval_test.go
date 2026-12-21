@@ -24,7 +24,7 @@ var errTooLong = errors.New("too long")
 
 // approvedProposals is a package with an approval-required write and a read. Each
 // call of the factory builds its own fake sink, recorded in queues.
-func approvedProposals(queues *[]*fakeQueue) func(testing.TB) mcpkit.Package {
+func approvedProposals(queues *[]*fakeQueue, effect mcpkit.WriteEffect) func(testing.TB) mcpkit.Package {
 	var mu sync.Mutex
 	return func(testing.TB) mcpkit.Package {
 		q := &fakeQueue{}
@@ -35,7 +35,7 @@ func approvedProposals(queues *[]*fakeQueue) func(testing.TB) mcpkit.Package {
 		failures := mcpkit.Failures{Fallback: "The proposal could not be confirmed; it may have been saved.",
 			Ordered: []mcpkit.Summary{{Class: errTooLong, Text: "The proposal is too long."}}}
 		return mcpkit.Package{Name: "proposals", Owner: mcpkit.Owner{Team: "P", Contact: "p@example.com"}, Tools: []mcpkit.Tool{
-			mcpkit.Write(mcpkit.WriteTool[in, out]{Tool: &mcp.Tool{Name: "propose", Title: "Propose a `term`"}, Output: policy, Failures: failures,
+			mcpkit.Write(mcpkit.WriteTool[in, out]{Tool: &mcp.Tool{Name: "propose", Title: "Propose a `term`"}, Output: policy, Failures: failures, Effect: effect,
 				Prepare: func(_ context.Context, i in) (mcpkit.WritePlan[out], error) {
 					if len(i.Text) > 10 {
 						return mcpkit.WritePlan[out]{}, errTooLong
@@ -70,7 +70,7 @@ func TestCheckApprovedWrites(t *testing.T) {
 	cases[0].Check = func(_ testing.TB, r *mcp.CallToolResult) {
 		checked = append(checked, r.Content[0].(*mcp.TextContent).Text)
 	}
-	CheckApprovedWrites(t, approvedProposals(&queues), cases)
+	CheckApprovedWrites(t, approvedProposals(&queues, mcpkit.Additive), cases)
 	// Two case endpoints and two probe endpoints: only the case packages
 	// commit, once per profile; the probes never reach a sink.
 	var commits []string
@@ -79,6 +79,23 @@ func TestCheckApprovedWrites(t *testing.T) {
 	}
 	if len(queues) != 4 || fmt.Sprint(commits) != "[[a ``` b] [a ``` b] [] []]" || len(checked) != 2 {
 		t.Errorf("commits %v, checked %v", commits, checked)
+	}
+}
+
+func TestApprovedEffects(t *testing.T) {
+	var queues []*fakeQueue
+	for _, effect := range []mcpkit.WriteEffect{mcpkit.Update, mcpkit.SoftDelete} {
+		CheckApprovedWrites(t, approvedProposals(&queues, effect), approvedCases())
+	}
+	// Both profiles must agree on more than the name and destructive hint.
+	effect := mcpkit.Update
+	errs := runApproved(t, func(t testing.TB) mcpkit.Package {
+		p := approvedProposals(&queues, effect)(t)
+		effect = mcpkit.SoftDelete
+		return p
+	}, approvedCases())
+	if len(errs) == 0 {
+		t.Error("accepted a different effect on the second profile")
 	}
 }
 
@@ -96,7 +113,7 @@ func TestApprovedRunnerFindings(t *testing.T) {
 		}, "no approval challenge"},
 		"no success": {func(c []ApprovedCase) []ApprovedCase { return c[1:] }, `tool "propose" has no successful case`},
 	} {
-		errs := runApproved(t, approvedProposals(&queues), tc.mutate(approvedCases()))
+		errs := runApproved(t, approvedProposals(&queues, mcpkit.Additive), tc.mutate(approvedCases()))
 		if !strings.Contains(fmt.Sprint(errs), tc.want) {
 			t.Errorf("%s: %v", name, errs)
 		}
@@ -106,7 +123,7 @@ func TestApprovedRunnerFindings(t *testing.T) {
 func TestChecksRefuseApprovalPackages(t *testing.T) {
 	var queues []*fakeQueue
 	for _, writes := range []bool{false, true} {
-		errs := run(t, approvedProposals(&queues), []Case{{Tool: "propose", Arguments: map[string]any{"text": "a"}}}, writes)
+		errs := run(t, approvedProposals(&queues, mcpkit.Additive), []Case{{Tool: "propose", Arguments: map[string]any{"text": "a"}}}, writes)
 		if !strings.Contains(fmt.Sprint(errs), "CheckApprovedWrites") {
 			t.Errorf("writes=%v: %v", writes, errs)
 		}

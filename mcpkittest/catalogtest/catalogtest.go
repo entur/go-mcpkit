@@ -57,6 +57,13 @@ func Suggestions(p mcpkit.Package) ([]Suggestion, error) {
 	writes := &mcpkit.WritePolicy{Authorize: func(context.Context, string) error { return errProbe }}
 	host := mcpkit.HostPolicy{AllowWrites: true}
 	if slices.ContainsFunc(p.Tools, mcpkit.Tool.RequiresApproval) {
+		changes := make(map[string]mcpkit.WriteEffect)
+		for _, tool := range p.Tools {
+			if name, effect := tool.Change(); effect != mcpkit.Additive {
+				changes[name] = effect
+			}
+		}
+		writes.AllowedChanges, host.AllowedChanges = changes, changes
 		writes.Approval = &mcpkit.Approval{Audience: "catalogtest probe", Epoch: "probe", Question: "catalog probe",
 			Keys:        []mcpkit.ApprovalKey{{ID: "probe", Secret: []byte(rand.Text() + rand.Text())}},
 			Principal:   func(context.Context) (string, error) { return "", errProbe },
@@ -100,11 +107,11 @@ func Suggestions(p mcpkit.Package) ([]Suggestion, error) {
 // profile: the format, the profile and every tool sorted by name, each with
 // its complete descriptor as the SDK encodes it and a separate review
 // section (the package, the suggested and effective wording and the pin of
-// a packaged tool; "direct" for the host's own; requiresApproval only when
-// the tool's calls need approval). Object keys are sorted,
-// arrays keep their order and numbers are exact; two-space indentation, LF
-// and a final newline. profile only labels the document: pass the catalog
-// of an endpoint with that profile. An unknown profile, a nil descriptor, a
+// a packaged tool, "direct" for the host's own, requiresApproval only when
+// needed, effect only for updates and soft deletes). Object keys are sorted,
+// arrays keep their order and numbers are exact. Render uses two-space
+// indentation, LF and a final newline. The profile labels the document only.
+// Pass a matching catalog. An unknown profile, a nil descriptor, a
 // repeated name or a value that does not encode is an error, never a
 // partial document. Render changes nothing it is given and writes no files.
 func Render(entries []mcpkit.CatalogEntry, profile mcpkit.Profile) ([]byte, error) {
@@ -158,6 +165,9 @@ func reviewOf(e mcpkit.CatalogEntry) map[string]any {
 	}
 	if e.RequiresApproval {
 		review["requiresApproval"] = true
+	}
+	if e.Effect != mcpkit.Additive {
+		review["effect"] = e.Effect
 	}
 	return review
 }

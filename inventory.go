@@ -21,15 +21,16 @@ type CatalogEntry struct {
 	Based string
 	// RequiresApproval is true for a write declared with Prepare.
 	RequiresApproval bool
+	// Effect is the declared write effect. Ignore it for read-only tools.
+	Effect WriteEffect
 }
 
 // record is a committed tool: its descriptor, shared with the SDK server
-// and never changed after commit, its wording review and whether its calls
-// need approval.
+// and never changed after commit, its wording review and declared effect.
 type record struct {
-	desc     *mcp.Tool
-	review   review
-	approval bool
+	desc   *mcp.Tool
+	review review
+	effect effect
 }
 
 // publish appends a committed batch to ep's catalog at once.
@@ -54,7 +55,7 @@ func (ep *Endpoint) Catalog() []CatalogEntry {
 	for _, r := range records {
 		out = append(out, CatalogEntry{Tool: deepCopy(r.desc), Package: r.review.info,
 			Suggested: r.review.suggested.clone(), Effective: r.review.effective.clone(), Based: r.review.based,
-			RequiresApproval: r.approval})
+			RequiresApproval: r.effect.approval, Effect: r.effect.change})
 	}
 	return out
 }

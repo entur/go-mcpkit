@@ -36,14 +36,18 @@ type WritePlan[O any] struct {
 	// Canonical is a deterministic, complete encoding of the approved
 	// proposal: non-empty, at most 32 KiB. It leaves out only incidental
 	// metadata the module's contract declares outside the proposal, such as
-	// the attempt time or hints.
+	// the attempt time or hints. For Update and SoftDelete include identity,
+	// expected revision, affected scope and version, operation ID and exact
+	// change. For SoftDelete include the trash destination and retention.
 	Canonical []byte
 	// Text is the review body: a complete, faithful rendering of Canonical
 	// and its target, at most 8 KiB of valid UTF-8 with no control character
 	// other than LF and TAB, no U+2028/U+2029 and no bidirectional control.
 	Text string
-	// Commit saves exactly this prepared record. It is the only effect, takes
-	// no client input and is entered at most once per admitted call.
+	// Commit applies exactly this proposal. It is the only effect, takes
+	// no client input and is entered at most once per admitted call. For
+	// Update and SoftDelete the store must atomically recheck authority and
+	// preconditions, advance the revision and record a unique receipt (ADR 0008).
 	Commit func(context.Context) (O, error)
 }
 
@@ -341,7 +345,8 @@ type gate struct {
 	policy                   *approvalPolicy
 	endpoint, profile, scope string // scope: the package name, or "\x00direct"
 	tool, title              string // title: escaped, set when the descriptor is final
-	implBytes                int    // the encoded implementation the SDK adds to every result
+	change                   WriteEffect
+	implBytes                int // the encoded implementation the SDK adds to every result
 	texts                    [3]string
 	decode                   func(json.RawMessage) (any, error)
 	prepare                  func(context.Context, any) (plan, error)
@@ -369,8 +374,13 @@ func (g *gate) message(p plan) (string, bool) {
 
 // trusted encodes the trusted context of a call.
 func (g *gate) trusted(route, principal string) []byte {
-	return enc([]byte(approvalTag), []byte("tools/call"), []byte(g.policy.audience), []byte(g.policy.epoch),
+	bound := enc([]byte(approvalTag), []byte("tools/call"), []byte(g.policy.audience), []byte(g.policy.epoch),
 		[]byte(g.endpoint), []byte(route), []byte(g.profile), []byte(g.scope), []byte(g.tool), []byte(principal))
+	// Preserve ADR 0005's exact encoding for existing approvals.
+	if g.change != Additive {
+		bound = append(bound, enc([]byte(g.change))...)
+	}
+	return bound
 }
 
 // binding is the binding tag of a challenge.

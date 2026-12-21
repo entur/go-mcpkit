@@ -151,6 +151,7 @@ func (s *noteSink) tool(name, title string) WriteTool[noteIn, noteOut] {
 // afxConfig shapes an approval fixture; zero values take defaults.
 type afxConfig struct {
 	name, audience, epoch, question, title string
+	effect                                 WriteEffect // direct note tool
 	keys                                   []ApprovalKey
 	profile                                Profile
 	paths                                  []string
@@ -226,10 +227,14 @@ func newAFX(t *testing.T, cfg afxConfig) *afx {
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, r.Header.Get("X-Principal"))))
 		})
 	}
+	var changes map[string]WriteEffect
+	if cfg.effect != Additive {
+		changes = map[string]WriteEffect{"note": cfg.effect}
+	}
 	ep, err := b.Endpoint(or(cfg.name, "notes"), EndpointOptions{
 		Implementation: mcp.Implementation{Name: "notes", Version: "1", Title: cfg.implTitle},
 		Access:         Protected(auth, "test principals"), Instructions: instructions(t), Profile: cfg.profile,
-		Writes: &WritePolicy{Approval: approval, Authorize: func(_ context.Context, tool string) error {
+		Writes: &WritePolicy{Approval: approval, AllowedChanges: changes, Authorize: func(_ context.Context, tool string) error {
 			f.note("write " + tool)
 			if f.deny.Load() == "write" {
 				return errDenied
@@ -247,7 +252,9 @@ func newAFX(t *testing.T, cfg afxConfig) *afx {
 		return time.Now()
 	}
 	title := or(cfg.title, "Save a note")
-	if err := AddWriteTool(ep, f.sink.tool("note", title)); err != nil {
+	direct := f.sink.tool("note", title)
+	direct.Effect = cfg.effect
+	if err := AddWriteTool(ep, direct); err != nil {
 		t.Fatal(err)
 	}
 	err = ep.AddPackage(Package{Name: "pk", Owner: Owner{Team: "T", Contact: "t@example.com"}, Tools: []Tool{
@@ -791,6 +798,7 @@ func TestApprovalBinding(t *testing.T) {
 		step ApprovalStep
 	}{
 		{"same deployment", base, ApprovalGranted},
+		{"changed effect", afxConfig{paths: base.paths, effect: Update}, ApprovalUnverified},
 		{"audience", afxConfig{paths: base.paths, audience: "other"}, ApprovalUnverified},
 		{"epoch", afxConfig{paths: base.paths, epoch: "2"}, ApprovalUnverified},
 		{"endpoint name", afxConfig{paths: base.paths, name: "other"}, ApprovalUnverified},
@@ -806,6 +814,25 @@ func TestApprovalBinding(t *testing.T) {
 		if got := g.last().Approval; got != tc.step {
 			t.Errorf("%s: step %v", tc.name, got)
 		}
+	}
+}
+
+// A rolling deployment can change only the declared effect. Even identical
+// arguments, review text and canonical bytes cannot authorize a deletion.
+func TestApprovalChangeBinding(t *testing.T) {
+	edit := newAFX(t, afxConfig{effect: Update})
+	trash := newAFX(t, afxConfig{effect: SoftDelete})
+	call := acall{tool: "note"}
+	ch := edit.ask(call)
+	if r := trash.redeem(call, ch, accept(ch)); trash.last().Approval != ApprovalUnverified || r.literal() != litInvalid {
+		t.Fatalf("update approval reused for deletion: %s", r.body)
+	}
+	if p, c := trash.sink.counts(); p != 0 || c != 0 {
+		t.Fatalf("changed effect reached the module: %d prepares, %d commits", p, c)
+	}
+	ch = trash.ask(call)
+	if r := trash.redeem(call, ch, accept(ch)); trash.last().Approval != ApprovalGranted {
+		t.Fatalf("fresh deletion approval: %s", r.body)
 	}
 }
 
@@ -1145,13 +1172,14 @@ func TestApprovalTitleAttacks(t *testing.T) {
 	}
 }
 
+func registrationApproval() *Approval {
+	return &Approval{Audience: "a", Epoch: "1", Keys: []ApprovalKey{approvalKey1}, Question: noteQuestion,
+		Principal: func(context.Context) (string, error) { return "p", nil }, TrustClient: func(context.Context) error { return nil }}
+}
+
 // TestApprovalRegistration: the declaration and policy gates.
 func TestApprovalRegistration(t *testing.T) {
 	sink := &noteSink{}
-	policy := func() *Approval {
-		return &Approval{Audience: "a", Epoch: "1", Keys: []ApprovalKey{approvalKey1}, Question: noteQuestion,
-			Principal: func(context.Context) (string, error) { return "p", nil }, TrustClient: func(context.Context) error { return nil }}
-	}
 	endpoint := func(a *Approval) (*Endpoint, error) {
 		return New(Options{}).Endpoint("e", EndpointOptions{Implementation: mcp.Implementation{Name: "e"}, Access: Protected(passThrough, "t"),
 			Instructions: instructions(t), Writes: &WritePolicy{Authorize: allowWrites, Approval: a}})
@@ -1179,31 +1207,31 @@ func TestApprovalRegistration(t *testing.T) {
 		"long lifetime":     func(a *Approval) { a.Lifetime = 7*24*time.Hour + time.Second },
 		"fractional second": func(a *Approval) { a.Lifetime = time.Minute + time.Millisecond },
 	} {
-		a := policy()
+		a := registrationApproval()
 		mutate(a)
 		if _, err := endpoint(a); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	a256 := policy()
+	a256 := registrationApproval()
 	a256.Question = strings.Repeat("q", 256)
 	if _, err := endpoint(a256); err != nil {
 		t.Errorf("a 256-byte question: %v", err)
 	}
 	for _, l := range []time.Duration{time.Minute, 7 * 24 * time.Hour} {
-		a := policy()
+		a := registrationApproval()
 		a.Lifetime = l
 		if _, err := endpoint(a); err != nil {
 			t.Errorf("lifetime %v: %v", l, err)
 		}
 	}
 	if _, err := New(Options{}).Endpoint("e", EndpointOptions{Implementation: mcp.Implementation{Name: "e"}, Access: PublicReadOnly("open"),
-		Instructions: instructions(t), Writes: &WritePolicy{Authorize: allowWrites, Approval: policy()}}); err == nil {
+		Instructions: instructions(t), Writes: &WritePolicy{Authorize: allowWrites, Approval: registrationApproval()}}); err == nil {
 		t.Error("approval on a public endpoint")
 	}
 
 	// Keys are copied: changing the caller's secret changes nothing.
-	a := policy()
+	a := registrationApproval()
 	secret := slices.Clone(approvalKey1.Secret)
 	a.Keys = []ApprovalKey{{ID: "k1", Secret: secret}}
 	ep, err := endpoint(a)
@@ -1251,7 +1279,7 @@ func TestApprovalRegistration(t *testing.T) {
 	var registered []string
 	b := New(Options{Observer: Observer{Registered: func(tool string) { registered = append(registered, tool) }}})
 	pep, err := b.Endpoint("p", EndpointOptions{Implementation: mcp.Implementation{Name: "p"}, Access: Protected(passThrough, "t"),
-		Instructions: instructions(t), Writes: &WritePolicy{Authorize: allowWrites, Approval: policy()}})
+		Instructions: instructions(t), Writes: &WritePolicy{Authorize: allowWrites, Approval: registrationApproval()}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1273,6 +1301,85 @@ func TestApprovalRegistration(t *testing.T) {
 	}
 	if p, _ := sink.counts(); p != 0 {
 		t.Errorf("registration prepared %d plans", p)
+	}
+}
+
+func TestChangeAdmission(t *testing.T) {
+	changes := map[string]WriteEffect{"edit": Update, "pk.trash": SoftDelete}
+	opts := EndpointOptions{Implementation: mcp.Implementation{Name: "p"}, Access: Protected(passThrough, "t"),
+		Instructions: instructions(t), Writes: &WritePolicy{Authorize: allowWrites, AllowedChanges: changes}}
+	legacy, err := New(Options{}).Endpoint("p", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle := submit("edit", new([]string))
+	handle.Effect = Update
+	if err := AddWriteTool(legacy, handle); err == nil {
+		t.Fatal("admitted an update with only Handle")
+	}
+	opts.Writes.Approval = registrationApproval()
+	ep, err := New(Options{}).Endpoint("p", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes["edit"] = "purge"
+	if _, err := New(Options{}).Endpoint("p", opts); err == nil {
+		t.Fatal("accepted an unknown effect in the endpoint policy")
+	}
+	sink := &noteSink{}
+	for _, denied := range []struct {
+		name   string
+		effect WriteEffect
+	}{{"unlisted", Update}, {"edit", Additive}, {"edit", SoftDelete}, {"edit", "purge"}} {
+		w := sink.tool(denied.name, "Edit")
+		w.Effect = denied.effect
+		if err := AddWriteTool(ep, w); err == nil {
+			t.Fatalf("admitted %q with effect %q", denied.name, denied.effect)
+		}
+	}
+	w := sink.tool("edit", "Edit")
+	w.Effect = Update
+	w.Tool.Annotations = &mcp.ToolAnnotations{DestructiveHint: new(false)}
+	if err := AddWriteTool(ep, w); err == nil {
+		t.Fatal("accepted destructiveHint false on an update")
+	}
+	w.Tool.Annotations = nil
+	if err := AddWriteTool(ep, w); err != nil {
+		t.Fatalf("endpoint did not freeze permissions: %v", err)
+	}
+
+	trash := sink.tool("pk.trash", "Remove")
+	trash.Effect = SoftDelete
+	trash.Tool.Annotations = &mcp.ToolAnnotations{DestructiveHint: new(true), OpenWorldHint: new(false)}
+	pkg := Package{Name: "pk", Owner: Owner{Team: "T", Contact: "t@example.com"},
+		Tools: []Tool{Write(sink.tool("pk.add", "Save")), Write(trash)}}
+	h := HostPolicy{AllowWrites: true, Failures: approvalSummaries()}
+	for _, allowed := range []map[string]WriteEffect{nil, {"pk.trash": Update}} {
+		h.AllowedChanges = allowed
+		if err := ep.AddPackage(pkg, h); err == nil || len(ep.Catalog()) != 1 {
+			t.Fatalf("package with permissions %v was not refused atomically: %v", allowed, err)
+		}
+	}
+	h.AllowedChanges = map[string]WriteEffect{"pk.trash": SoftDelete}
+	h.Admit = func(_ PackageInfo, infos []ToolInfo) error {
+		if i := infos[1]; i.Effect != SoftDelete || !i.RequiresApproval || i.ReadOnly || i.OpenWorld || i.Idempotent {
+			t.Errorf("admitted deletion: %+v", i)
+		}
+		return nil
+	}
+	if err := ep.AddPackage(pkg, h); err != nil {
+		t.Fatal(err)
+	}
+	want := []WriteEffect{Update, Additive, SoftDelete}
+	entries := ep.Catalog()
+	if len(entries) != len(want) {
+		t.Fatalf("catalog has %d entries, want %d", len(entries), len(want))
+	}
+	for i, e := range entries {
+		a := e.Tool.Annotations
+		if e.Effect != want[i] || !e.RequiresApproval || a.ReadOnlyHint || a.DestructiveHint == nil || *a.DestructiveHint != (want[i] != Additive) {
+			t.Errorf("catalog entry %d: %+v annotations %+v", i, e, a)
+		}
 	}
 }
 

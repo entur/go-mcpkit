@@ -41,21 +41,33 @@ func AddReadTool[I, O any](ep *Endpoint, t ReadTool[I, O]) error {
 	return ep.commit("", p.hook())
 }
 
-// WriteTool is a typed additive write: it adds a record and never changes or
-// deletes existing state. Its input schema is inferred from I and its output
-// schema from O; Tool carries neither. A write registers only on an endpoint
-// with a WritePolicy, and a package that declares one only with
-// HostPolicy.AllowWrites. Exactly one of Handle and Prepare is set: Handle is
-// ADR 0003's host-managed mode, Prepare requires approval of the exact
-// content in the client (ADR 0005).
+// WriteEffect is the single operation a WriteTool can perform (ADR 0008).
+type WriteEffect string
+
+const (
+	// Additive adds a record and leaves existing records unchanged.
+	Additive WriteEffect = ""
+	// Update replaces or edits one live record at the expected revision,
+	// retaining the previous revision.
+	Update WriteEffect = "update"
+	// SoftDelete moves one live application record at the expected revision
+	// to a working trash bin. Infrastructure and permanent deletion are excluded.
+	SoftDelete WriteEffect = "softDelete"
+)
+
+// WriteTool is a typed write. Its schemas are inferred from I and O.
+// Set exactly one of Handle (host-managed, additive only) and Prepare
+// (client approval of the exact change, ADR 0005).
 type WriteTool[I, O any] struct {
-	// Tool supplies the name, a non-blank title, the description and
-	// optional annotations. The kit copies it and derives the effect hints:
-	// readOnlyHint false, destructiveHint false and idempotentHint from
-	// Idempotent. openWorldHint stays the descriptor's own (absent means
-	// true). A descriptor that claims readOnlyHint, destructiveHint, or
-	// idempotentHint while Idempotent is false is refused.
+	// Tool supplies the name, a non-blank title, description and optional
+	// annotations. The kit sets readOnlyHint false, destructiveHint for
+	// Update and SoftDelete, and idempotentHint from Idempotent. It preserves
+	// openWorldHint and refuses contradictory hints.
 	Tool *mcp.Tool
+	// Effect defaults to Additive. Update and SoftDelete require Prepare
+	// and an exact AllowedChanges entry at the endpoint and, for a package,
+	// in the host policy. The module enforces the declared effect in its store.
+	Effect WriteEffect
 	// Idempotent is a reviewed promise of the handler and its sink that a
 	// repeated call with the same arguments adds nothing more. The kit
 	// publishes it and does not implement it.
@@ -94,6 +106,7 @@ func AddWriteTool[I, O any](ep *Endpoint, t WriteTool[I, O]) error {
 // effect is a tool's declared effect, fixed by its declaration type.
 type effect struct {
 	write      bool
+	change     WriteEffect
 	idempotent bool // writes only
 	approval   bool // a Prepare write
 }
@@ -105,10 +118,12 @@ func prepareRead[I, O any](ep *Endpoint, t ReadTool[I, O], pk *packaged) (*prepa
 
 // prepareWrite prepares t for ep; pk is nil for a direct tool.
 func prepareWrite[I, O any](ep *Endpoint, t WriteTool[I, O], pk *packaged) (*prepared, error) {
-	eff := effect{write: true, idempotent: t.Idempotent, approval: t.Prepare != nil}
+	eff := effect{write: true, change: t.Effect, idempotent: t.Idempotent, approval: t.Prepare != nil}
 	switch {
 	case t.Handle != nil && t.Prepare != nil:
 		return nil, toolError(t.Tool, errors.New("set exactly one of Handle and Prepare"))
+	case t.Effect != Additive && t.Prepare == nil:
+		return nil, toolError(t.Tool, errors.New("an update or deletion requires Prepare"))
 	case t.Prepare == nil:
 		return prepareTyped(ep, t.Tool, eff, t.Output, t.Failures, t.Handle, pk)
 	}
@@ -339,6 +354,9 @@ func (ep *Endpoint) prepare(t *mcp.Tool, eff effect, in, out *jsonschema.Schema,
 	if err != nil {
 		return nil, toolError(t, err)
 	}
+	if ep.changes[d.Name] != eff.change {
+		return nil, toolError(d, errors.New("declared effect does not match WritePolicy.AllowedChanges"))
+	}
 	if in.Type != "object" {
 		return nil, toolError(t, errors.New("input schema must be an object"))
 	}
@@ -379,7 +397,7 @@ func (ep *Endpoint) prepare(t *mcp.Tool, eff effect, in, out *jsonschema.Schema,
 		if pk != nil {
 			scope = pk.info.Name
 		}
-		c.gate = &gate{policy: ep.approval, endpoint: ep.name, profile: ep.profile.name(), scope: scope, tool: d.Name,
+		c.gate = &gate{policy: ep.approval, endpoint: ep.name, profile: ep.profile.name(), scope: scope, tool: d.Name, change: eff.change,
 			implBytes: ep.implBytes, texts: texts}
 	}
 	return &prepared{desc: d, effect: eff, policy: policy, handler: ep.handler(c), callee: c}, nil
@@ -415,7 +433,7 @@ func (ep *Endpoint) commit(pkg string, tools ...*prepared) error {
 		// The raw API, never the SDK's typed mcp.AddTool: its validation errors
 		// would reach the client as text outside the failure catalog.
 		ep.server.AddTool(t.desc, t.handler)
-		records = append(records, &record{desc: t.desc, review: t.review, approval: t.effect.approval})
+		records = append(records, &record{desc: t.desc, review: t.review, effect: t.effect})
 	}
 	ep.publish(records)
 	if b.observer.Registered != nil {
@@ -631,10 +649,7 @@ func failure(text, token string) *mcp.CallToolResult {
 
 // descriptor snapshots t without its schemas, so later changes to t cannot
 // reach the published descriptor, and sets the effect hints its declaration
-// implies. A read is marked read-only and may not claim to be destructive. A
-// write is marked not read-only, not destructive and idempotent exactly when
-// declared so; a descriptor that claims otherwise is refused, never
-// corrected.
+// implies. A descriptor that contradicts the declaration is refused.
 func descriptor(t *mcp.Tool, eff effect) (*mcp.Tool, error) {
 	switch {
 	case t == nil || t.Name == "":
@@ -646,15 +661,15 @@ func descriptor(t *mcp.Tool, eff effect) (*mcp.Tool, error) {
 	case t.Meta != nil:
 		return nil, errors.New("_meta is not supported")
 	}
+	destructive := eff.change != Additive
 	if a := t.Annotations; a != nil {
-		destructive := a.DestructiveHint != nil && *a.DestructiveHint
 		switch {
-		case !eff.write && destructive:
+		case !eff.write && a.DestructiveHint != nil && *a.DestructiveHint:
 			return nil, errors.New("a read-only tool cannot be destructive")
 		case eff.write && a.ReadOnlyHint:
 			return nil, errors.New("a write cannot claim readOnlyHint")
-		case eff.write && destructive:
-			return nil, errors.New("an additive write cannot be destructive")
+		case eff.write && a.DestructiveHint != nil && *a.DestructiveHint != destructive:
+			return nil, errors.New("destructiveHint contradicts the declared write effect")
 		case eff.write && a.IdempotentHint && !eff.idempotent:
 			return nil, errors.New("idempotentHint is set but Idempotent is false")
 		}
@@ -670,7 +685,7 @@ func descriptor(t *mcp.Tool, eff effect) (*mcp.Tool, error) {
 	}
 	if eff.write {
 		d.Annotations.ReadOnlyHint = false
-		d.Annotations.DestructiveHint = new(false)
+		d.Annotations.DestructiveHint = new(destructive)
 		d.Annotations.IdempotentHint = eff.idempotent
 	} else {
 		d.Annotations.ReadOnlyHint = true
