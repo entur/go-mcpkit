@@ -12,9 +12,9 @@ observation metadata. Every other rule of ADR 0001 to 0004 stands. Writes withou
 
 == Context
 
-ADR 0003 leaves trusted approval of the exact content to the host (issue #24). Authentication says who calls; it does
-not say that a person approved the text a model sends. A host that serves a write such as a word-suggestion tool must
-build its own approval path today, or serve the write without one.
+ADR 0003 leaves trusted approval of the exact content to the host. Authentication says who calls; it does not say
+that a person approved the text a model sends. Without this ADR, a host that serves a write builds its own approval
+path, or serves the write without one.
 
 The MCP 2026-07-28 revision adds multi-round-trip requests (MRTR, SEP-2322;
 https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr). A `tools/call` may answer
@@ -23,64 +23,13 @@ answers and retries the call with `inputResponses` and the state echoed back. It
 
 The specification sets three server rules this design relies on:
 
-* treat `requestState` as attacker-controlled, protect its integrity and reject state that fails verification;
+* treat `requestState` as untrusted input, protect its integrity and reject state that fails verification;
 * never send an input request of a kind the client has not declared in the per-request
   `io.modelcontextprotocol/clientCapabilities`;
 * single use, where required, must be enforced server-side.
 
-go-sdk v1.9.0 implements MRTR on both sides. The kit serves stateless JSON (`http.go`), with four consequences:
-
-* For a client older than 2026-07-28, the SDK's legacy bridge would elicit through a reverse request. A stateless
-  transport cannot send one, so the call fails with SDK text outside every failure catalog.
-* A result with both content and input requests is a protocol error.
-* Nothing in the SDK binds a retry to the challenge: any arguments and any `accept` reach the handler.
-* `Completed` reads `Content[0]`, which a content-less challenge would make panic.
-
-Client support, as documented on 2026-12-02:
-
-[cols="1,3"]
-|===
-| Claude Code
-| Form and URL elicitation. It declares `elicitation` on 2026-07-28 connections, which its v2 runtime speaks (from
-v2.1.232 where flags are fetched, by default from v2.1.274). Its `Elicitation` hook can answer "without showing a
-dialog" (https://code.claude.com/docs/en/mcp, https://code.claude.com/docs/en/hooks).
-
-| Codex CLI
-| Opt-in 2026-07-28 "including … multi-round requests" since 0.147.0, through the `mcp_2026_07_28` feature
-(https://github.com/openai/codex/releases/tag/rust-v0.147.0).
-
-Elicitation depends on the approval policy: surfaced with `on-request`, rejected with `never`, and controlled by
-`mcp_elicitations` under `granular`.
-
-A form with no properties is auto-accepted when the permission prompt is auto-approved, and an automatic reviewer
-can answer (https://github.com/openai/codex/blob/main/codex-rs/codex-mcp/src/elicitation.rs).
-
-No desktop-app build is documented.
-
-| VS Code (GitHub Copilot)
-| Form and URL elicitation during an active turn. Cancelled in Autopilot, declined without an active turn
-(https://code.visualstudio.com/docs/copilot/guides/mcp-developer-guide).
-
-| Microsoft 365 Copilot
-| Declarative agents and Copilot Studio document no elicitation. Copilot's own confirmation shows the tool's
-description, not the arguments
-(https://learn.microsoft.com/en-us/microsoft-365-copilot/extensibility/plugin-confirmation-prompts).
-
-Copilot Cowork documents form mode only, with no protocol revision stated
-(https://learn.microsoft.com/en-us/copilot/cowork/cowork-elicitation-forms).
-
-| Others
-| A Microsoft MCP server guide lists VS Code, GitHub Copilot app and CLI, Claude Code and ChatGPT as able to approve
-writes that need 2026-07-28 elicitation, and the Claude web, desktop and mobile apps as not
-(https://learn.microsoft.com/en-us/graph/mcp-server/get-started#supported-clients).
-
-Any go-sdk client with an `ElicitationHandler` can answer programmatically.
-|===
-
-A documented feature is not a passing test of a given client, version or configuration.
-
-The design was reached by two independent proposals (one Claude, one Codex), two critique rounds with concrete
-failure scenarios, and the lead's rulings on four points left open.
+go-sdk v1.9.0 implements MRTR on both sides. The kit serves stateless JSON (`http.go`) and sends no reverse requests.
+A result with both content and input requests is a protocol error.
 
 == Decision
 
@@ -179,7 +128,7 @@ const (
 	ApprovalUntrusted                       // no principal or route, or TrustClient refused
 	ApprovalDeclined                        // decline, cancel, or the box left unticked
 	ApprovalMalformed                       // missing half, bad encoding or size, bad answer shape
-	ApprovalUnverified                      // unknown key or outer tag mismatch; not proof of an attack
+	ApprovalUnverified                      // unknown key or outer tag mismatch; makes no determination about intent
 	ApprovalExpired                         // authenticated times out of range, or the round's ctx ended
 	ApprovalMismatch                        // arguments, plan or question changed
 	ApprovalGranted                         // verified acceptance; Commit entered (not proof of persistence)
@@ -254,8 +203,8 @@ of every accepted number is therefore lossless, and a non-integral value can nev
 rounding. A later ADR may add exact decimal validation.
 
 **Binding.** The binding covers `SHA-256` of the raw argument bytes the kit validates and decodes. A retry with
-reordered keys or different whitespace is a mismatch, by design. The go-sdk client resends the same arguments, and a
-client that does not will fail its conformance test closed.
+reordered keys or different whitespace is a mismatch, by design. A client must resend the same argument bytes to
+redeem an approval, and the conformance test checks it.
 
 Validation for `Handle` writes and reads is unchanged.
 
@@ -283,8 +232,8 @@ state       = unpadded base64url(body | outer tag)
 decoding.
 
 **What is in clear.** The state carries no text, content digest, content ID or identity. The nonce, the times, the
-key ID and the parent `event_id` are visible and are not secrets. The random nonce stops a tag from becoming a stable
-content pseudonym.
+key ID and the parent `event_id` are visible and are not secrets. A random nonce per challenge keeps the tags of equal
+content distinct.
 
 **Route.** `Handler` puts the configured route path in a private context value, innermost, directly before the
 transport. No guard moves. A missing route fails closed. This binds one endpoint mounted at two paths, whose route
@@ -303,9 +252,8 @@ hooks may place different context in front of the sink.
    difference between replicas.
 
 Removing a verification key revokes only challenges signed with that key. To revoke every challenge, use a fresh
-`Epoch`: it refuses redemptions that start once every serving replica uses it. Until then a replica that still holds
-the previous epoch or key can admit those challenges, and a commit already admitted is unaffected. Blanket revocation
-by key replacement requires removing every key that could have signed an outstanding challenge.
+`Epoch`: it refuses redemptions that start once every serving replica uses it. A commit already admitted is unaffected.
+Blanket revocation by key replacement requires removing every key that could have signed an outstanding challenge.
 
 **Time.** The lifetime is the host's `Approval.Lifetime`: zero for 300 s, otherwise whole seconds from 1 minute to 7
 days; any other value refuses registration. `expires − issued` must equal the verifying replica's lifetime, with
@@ -313,13 +261,11 @@ overflow-safe arithmetic.
 * `issued` may be at most 30 s in the future.
 * The state is valid only while `now < expires`.
 * No renewal.
-* Replicas with different lifetimes reject each other's challenges, even with a shared key. A lifetime change
-  refuses challenges issued under the previous value, and rolling it back makes those still unexpired eligible
-  again. It is not a revocation; a fresh `Epoch` is.
+* A challenge verifies only on a replica whose lifetime equals the one it was issued under, whatever the key. A
+  lifetime change is therefore not a revocation; a fresh `Epoch` is.
 
-*Amendment (2026-12-03).* The lifetime, fixed at 300 s before, is a host choice: a stateless server cannot see a
-client session, and a person may answer a day later. A longer lifetime widens the replay window for the same verified
-principal, endpoint, tool, arguments and plan; the sink's uniqueness and erasure suppression must cover it.
+*Amendment (2026-12-03).* The lifetime is a host choice, so that a person may answer days later. The sink's uniqueness
+and erasure suppression must cover the whole lifetime.
 
 === Display
 
@@ -332,8 +278,8 @@ principal, endpoint, tool, arguments and plan; the sink's uniqueness and erasure
 
 The final escaped message is bound, and its expansion counts in both the message and the result budgets. A client
 that renders Markdown therefore shows the title and the body literally, and one that does not shows unambiguous fence
-lines. The fence is presentation: it is not proof of faithful rendering, and it does not stop persuasion inside the
-text.
+lines. The fence is presentation only: the host's conformance probe checks rendering, and the module answers for what
+`Text` says.
 
 **Character rules.** The title, `Question` and `Text` must be valid UTF-8 and non-blank, and must not contain:
 * a control character other than LF and TAB (the title and `Question` are single lines);
@@ -351,9 +297,8 @@ text.
 | Serialised control result, with JSON escaping and the SDK's `resultType` and `serverInfo` | 64 KiB
 |===
 
-The 8 KiB for `Text` covers the word-suggestion tool's worst case, about 7.5 KiB. A plan, title or question outside
-these rules or bounds is refused, never truncated: the effective fallback answers and `PackFailed` fires with
-`ErrApprovalPlan`.
+A plan, title or question outside these rules or bounds is refused, never truncated: the effective fallback answers
+and `PackFailed` fires with `ErrApprovalPlan`.
 
 **Form.** The form has one property, which is required:
 
@@ -365,7 +310,7 @@ these rules or bounds is refused, never truncated: the effective fallback answer
 
 * The input-request ID is `mcpkit.approval.` followed by the base64url nonce.
 * No field can edit the proposal. Changing it is a new call and a new approval.
-* The required boolean also keeps the form outside the auto-accept rule for forms without properties.
+* The form always has a required property.
 
 === State machine
 
@@ -396,11 +341,11 @@ panic before Commit → Fallback + Recovered;  after Commit is entered → ADR 0
 ----
 
 * `Commit` is called on the plan prepared in the verifying round, never on a plan prepared again.
-* One challenge per call; an invalid continuation is never asked again. This is a deliberate, bounded exception to
-  the specification's advice to re-ask for missing input.
-* The go-sdk client caps an exchange at ten input-required invocations; this design uses one.
-* Explicit empty state without responses is indistinguishable from no state, and starts a challenge.
-* A malformed extra entry fails in the SDK's decoder before the tool boundary, as today.
+* One challenge per approval exchange; an invalid continuation is never asked again. This is a deliberate, bounded
+  exception to the specification's advice to re-ask for missing input.
+* An approval exchange uses one input-required round, within go-sdk's limit of ten per exchange.
+* Explicit empty state without responses is treated as no state, and starts a challenge.
+* A malformed extra entry is refused by the SDK's decoder before the tool boundary.
 
 === Failure texts
 
@@ -420,8 +365,7 @@ Every `Prepare` write must resolve each class to an unkeyed summary other than t
 * for a direct write, a summary in its own catalog.
 
 The kit resolves and freezes the three selections at registration. The literals answer only before `Commit`. They
-may say that this attempt submitted nothing, never that nothing was submitted, since an earlier or concurrent attempt
-may have.
+may say that this attempt submitted nothing, never that nothing was submitted.
 
 After `Commit` is entered, an error that matches a reserved class answers the fallback, and every failure keeps ADR
 0003's unknown-outcome rule. The `[event_id:` suffix and marker rules apply unchanged. Nothing renders an error, an
@@ -453,7 +397,9 @@ retries or rolls back a write.
   keep their documented sensitive-cause exceptions.
 
 **`ProfileM365`.** It behaves identically. The profile neither grants nor refuses approval; each request's
-capabilities do. A Microsoft 365 integration without demonstrated MRTR answers Unavailable.
+capabilities do. An integration that has not demonstrated MRTR support in its conformance test answers
+`Unavailable`: as `Unsupported` when the request lacks the capability, and as `Untrusted` when the host does not admit
+the client.
 
 **Catalog.**
 * `ToolInfo.RequiresApproval` is visible to `Admit`.
@@ -471,12 +417,12 @@ capabilities do. A Microsoft 365 integration without demonstrated MRTR answers U
 * `catalogtest.Suggestions` supports packages containing `Prepare` declarations as well as legacy writes. Its private,
   never-served probe satisfies the approval policy and the required host-summary checks with test-only dependencies.
   It stops before the SDK commit and invokes no `Handle`, module `Prepare` or `Commit`, issuer, authorizer or
-  client-trust callback. This creates no production registration bypass. Regression tests cover read, legacy-write
-  and approval packages, preserve the pins, and prove zero registrations, effects and callbacks.
+  client-trust callback. Regression tests on read, legacy-write and approval packages require preserved pins and
+  zero registrations, effects and callbacks.
 
 **Transport.**
-* Unchanged: request-cancellation propagation stays off, and there is no kit-wide timeout. On this transport a
-  client disconnect does not abort `Commit`.
+* Unchanged: request-cancellation propagation stays off, and there is no kit-wide timeout. `Commit`'s context is
+  not cancelled when a client disconnects.
 * The host bounds its callbacks and sink I/O with finite deadlines and honours `ctx`.
 * The kit checks `ctx.Err()` and the expiry immediately before `Commit`.
 * Human think time falls between requests and is bounded by the lifetime.
@@ -488,14 +434,9 @@ The kit verifies a **client-attested confirmation of the exact text**. A client 
 endpoint, route, profile, verified principal (including the OAuth client), package, tool, raw arguments, prepared
 plan and complete question. Both `Authorize` checks and `TrustClient` passed in that same request.
 
-It is **never proof that a person saw, read or chose the text**. Clients answer programmatically through:
-* Claude Code's `Elicitation` and `ElicitationResult` hooks;
-* Codex's auto-accept of forms without properties and its automatic reviewer;
-* any go-sdk `ElicitationHandler`;
-* any holder of the user's credential.
-
-Brand, profile, descriptor hints, `clientInfo`, the answer's `_meta` and the OAuth client ID establish no person. A
-URL-mode `accept` means consent to navigate, not completion.
+It is **never proof that a person saw, read or chose the text**. Brand, profile, descriptor hints, `clientInfo`, the
+answer's `_meta` and the OAuth client ID establish no person. A URL-mode `accept` means consent to navigate, not
+completion.
 
 Where independent evidence of a person is required, a host uses a separately authenticated review service with a
 content-bound receipt.
@@ -509,10 +450,9 @@ A host that sets `Approval`:
 * **Conformance probe.** Records a test per client surface and version: the actual build, flags, OAuth client and
   per-request capabilities; full rendering; tick, decline, cancel and expiry; and the autonomous, hook and reviewer
   modes. It repeats the test on major client upgrades.
-* **Replay within the lifetime.** Identical accepted retries may run, sequentially or concurrently, until the state
-  expires; each is authorised again. A decline does not revoke copied state. The sink must therefore enforce durable,
-  atomic uniqueness and compare collisions across replicas and restarts, and erasure suppression must cover the
-  window. Neither single use nor exactly once is provided.
+* **Uniqueness.** Authorises every redemption, sequential or concurrent, afresh. Keeps a state valid until it expires,
+  a decline included. Enforces durable, atomic uniqueness in the sink, compares collisions across replicas and
+  restarts, and suppresses erased records through the lifetime. The kit provides neither single use nor exactly once.
 * **Keys.** Manages the keys, `Audience`, `Epoch` and the principal encoding as above.
 * **Deadlines.** Bounds callbacks and sink I/O with finite deadlines.
 
@@ -545,13 +485,13 @@ toolchain and `GOTOOLCHAIN=go1.27.4`, with race, shuffle and 32-bit runs.
    * Principal: issuer, subject, organisation, client.
    * Plan and question: domain, canonical bytes, message, title, `Question`, schema.
    * Raw arguments, including reordered keys and whitespace.
-7. **Arguments.** Nested duplicates (a later member replacing an earlier object, which a typed decode would merge),
-   escaped-equal names, invalid Unicode, trailing data, depth, number tokens, exponents at both signs of the boundary
-   and oversized or overflowing exponent spellings, and values beyond 2^53. Numbers through `Handler`, with a custom
-   decoder that accepts any spelling for an integer field: `1.0000000000000000001`, `1e-400`, `0.1` and integers
-   beyond 64 bits are refused before `Prepare`; `1e0`, `1.5`, `-0`, `9007199254740993` and `18446744073709551615` are
-   accepted exactly. Plain, `.0` and exponent spellings of the same value classify alike, around 2^53 and at the
-   `int64` and `uint64` limits, for an exact integer decoder and a `float64` field.
+7. **Arguments.** Nested duplicates, including a later member that replaces an earlier object; escaped-equal names,
+   invalid Unicode, trailing data, depth, number tokens, exponents at both signs of the boundary and oversized or
+   overflowing exponent spellings, and values beyond 2^53. Numbers through `Handler`, with a custom decoder that accepts
+   any spelling for an integer field: `1.0000000000000000001`, `1e-400`, `0.1` and integers beyond 64 bits are refused
+   before `Prepare`; `1e0`, `1.5`, `-0`, `9007199254740993` and `18446744073709551615` are accepted exactly. Plain, `.0`
+   and exponent spellings of the same value classify alike, around 2^53 and at the `int64` and `uint64` limits, for an
+   exact integer decoder and a `float64` field.
 8. **State.**
    * Every field and tag; truncation, oversize and non-canonical base64; an unknown or retired key; constant-time
      comparison.
@@ -560,8 +500,8 @@ toolchain and `GOTOOLCHAIN=go1.27.4`, with race, shuffle and 32-bit runs.
    * Rotation across replicas.
    * A fuzzer for the codec and the answer.
 9. **Plan.**
-   * The word-suggestion tool's rendering goldens; a hint-only refresh keeps the approval, and a changed approved
-     content gives Mismatch.
+   * The existing rendering goldens of the reference proposal, kept with their expected outputs; a hint-only refresh
+     keeps the approval, and changed approved content gives Mismatch.
    * A refresh between `Prepare` and `Commit` still saves the round-2 record.
 10. **Replay.** Identical sequential and concurrent retries are each authorised, and the fake sink keeps one record.
     Also: fresh challenges for the same content; replay after decline, expiry and erasure; a lost final response.
@@ -600,19 +540,18 @@ writes.
 === Positive
 
 * A module can require approval of its exact content, and no host can serve that write without it.
-* The approval is bound to the caller, the client, the route, the arguments, the plan and the question shown. A
-  tampered, replayed-elsewhere or stale challenge never reaches `Commit`.
+* The approval is bound to the caller, the client, the route, the arguments, the plan and the question shown. Only a
+  challenge that verifies, matches that binding and has not expired reaches `Commit`.
 * Calls reaching the tool boundary without the required revision or declared form capability are refused with host
-  text, without attempting the SDK's legacy bridge. A client that declares support may still fail locally or meet SDK
-  parsing or protocol errors before that boundary; those keep their existing handling. Actual client support requires
-  the host's conformance probe.
+  text, without attempting the SDK's legacy bridge. Errors before that boundary keep their existing handling, and the
+  host's conformance probe establishes client support.
 * No server state: any replica can redeem a challenge.
 
 === Negative
 
 * The guarantee stops at the client. A host that needs evidence of a person must build more.
-* A client without 2026-07-28 form elicitation cannot use approval-required writes. That includes any Microsoft 365
-  Copilot integration that has not demonstrated support in its conformance test.
+* A client without 2026-07-28 form elicitation cannot use approval-required writes, and an integration that has not
+  demonstrated MRTR support in its conformance test answers `Unavailable`.
 * A client that re-serialises arguments between rounds cannot approve until a follow-up ADR.
 * Each approved write costs two authorised requests, and an approval expires after its lifetime
   (five minutes by default).
@@ -625,36 +564,29 @@ writes.
 
 **Rejected designs:**
 
-* *Host-built approval (ADR 0003 unchanged).* Every host would rebuild the gate, the binding and the legacy-client
-  refusal, and a module could not require it.
+* *Host-built approval (ADR 0003 unchanged).* Puts the gate, the binding and the legacy-client refusal in every host,
+  and a module cannot require it.
 * *URL-mode elicitation.* An `accept` means consent to open a page, not that the review happened. Using it as proof
   needs a host review service with server state and a receipt. It remains the path to stronger evidence.
-* *Server sessions or a redemption store.* Single use would need durable state and a crash and reconciliation
-  contract, and would still not deduplicate independent challenges. The stateless transport and an atomic,
-  deduplicating sink suffice for the first consumer.
-* *A strict argument normaliser in v1.* It is new security-critical parsing, with its own differential risks: decoded
-  versus escaped names, typed merging of duplicates, number spelling. A sound version is specified as the follow-up,
-  adopted only if a target client fails the byte-identical resend.
-* *Exact schema validation of every number in v1.* The pinned schema library types a `json.Number` as a string, so
-  exact decimal validation would need a second, numeric-aware schema validator in the kit. That is too much security
-  surface for v1. The kit refuses every number it cannot represent exactly instead (see "Arguments"); a later ADR may
-  add exact decimal validation.
-* *A render-only `Confirm` beside `Handle`.* Preparing again before the sink could commit a record from another
-  snapshot than the one approved, and a host could silently leave the callback unused.
-* *A fallback to host policy for clients that cannot answer.* It would be configured as "allow" and the approval
-  would mean nothing. A host that accepts another approval serves a separate endpoint without `Approval`, explicitly.
+* *Server sessions or a redemption store.* Needs durable state and a crash and reconciliation contract, and does not
+  deduplicate independent challenges. The stateless transport and an atomic, deduplicating sink suffice.
+* *A strict argument normaliser in v1.* New security-critical parsing of decoded versus escaped names, duplicate merging
+  and number spelling. A sound version is specified as the follow-up, adopted only if a target client fails the
+  byte-identical resend.
+* *Exact schema validation of every number in v1.* Needs a second, numeric-aware schema validator in the kit, since the
+  pinned schema library reads a `json.Number` as a string. The kit refuses every number it cannot represent exactly
+  instead (see "Arguments"); a later ADR may add exact decimal validation.
+* *A render-only `Confirm` beside `Handle`.* The commit must be the exact approved plan, and the host must not be able
+  to skip the confirmation; a separate `Confirm` provides neither.
+* *A fallback to host policy for clients that cannot answer.* Makes approval optional per host. A host that accepts
+  another approval serves a separate endpoint without `Approval`, explicitly.
 
-**Where the two converged proposals differed, this ADR takes the stricter choice:**
+**This ADR takes the stricter choice on:**
 
 * a key-ID ring of 32 to 64 byte secrets, rather than a bare list tried in turn;
 * a required `TrustClient`, rather than `Authorize` alone;
 * refusal literals resolved and frozen from the catalog, with reserved classes barred after `Commit`, rather than
   three endpoint strings;
-* a fixed five-minute lifetime, rather than a configurable one of up to ten minutes (amended 2026-12-03:
-  configurable, 1 minute to 7 days);
 * `Text` of at most 8 KiB, rather than 16 KiB;
 * `Epoch` kept, rather than relying on key removal alone;
 * the profile in the binding, although an endpoint has one.
-
-**Settled by the lead:** raw argument bytes; unrelated response entries ignored; no kit timeout or propagation
-change; the ten-value `ApprovalStep`.
