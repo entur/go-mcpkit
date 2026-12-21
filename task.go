@@ -689,7 +689,8 @@ func (w *taskWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // withExchange gives a task endpoint's request its exchange, as body and
 // context value, and the writer that sets the status of -32020. It sits
-// inside the body cap, so http.MaxBytesReader keeps the outer writer. Other
+// inside the configured body cap and enforces go-sdk's transport limit with
+// the writer it receives, so neither limit holds the task writer. Other
 // endpoints pass through. Eligibility is fixed once registration closes,
 // before Handler returns.
 func withExchange(ep *Endpoint, next http.Handler) http.Handler {
@@ -701,8 +702,8 @@ func withExchange(ep *Endpoint, next http.Handler) http.Handler {
 		// go-sdk bounds the body again at MaxRequestBodyBytes, with the writer
 		// it receives; http.MaxBytesReader has the server close the connection
 		// only through the writer it holds, which taskWriter cannot forward.
-		// So the same limit is set here first with the original writer, and
-		// go-sdk's reader passes its error through. The limit follows the
+		// So the same limit is set here first with the writer the route
+		// receives, and go-sdk's reader passes its error through. The limit follows the
 		// transport option, which Handler leaves at zero: go-sdk's default.
 		x := &taskExchange{ReadCloser: http.MaxBytesReader(w, r.Body, mcp.DefaultMaxRequestBodyBytes)}
 		r = r.WithContext(context.WithValue(r.Context(), taskExchangeKey{}, x))

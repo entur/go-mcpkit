@@ -147,9 +147,10 @@ On a configured HTTP route to an endpoint with an eligible tool:
   call's own `params.notifications.taskIds`. If it names task IDs without declaring the extension, return `-32021`
   with the same `error.data.requiredCapabilities` as in Poll, before acknowledgement. In every other case leave the
   request to the SDK, including its validation. Take a request-local copy of the capped body as the SDK reads it.
-  Preserve the bytes, read errors, Close, summary callback and the original writer passed to every body cap, go-sdk's
-  included. Add no separate read. Inside the cap, preserve flushing and change only the HTTP status specified in Poll
-  for a task header mismatch.
+  Preserve the request bytes, read errors, Close and the SDK's summary callback. Add no separate read. Before
+  installing the task writer, enforce both the configured body limit and the SDK transport limit with the writer the
+  route receives, so the SDK's own limit only passes their error through. Preserve flushing and change only the HTTP
+  status of a task method's `-32020` to 400.
 
 Task behaviour needs a configured HTTP route. Over stdio, discovery, listen and tool calls stay ordinary, and a
 dispatched task method answers `-32601` without opening a handle or running a tool.

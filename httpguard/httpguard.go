@@ -242,8 +242,8 @@ func StreamWriteDeadline(d time.Duration, onUnsupported func(*http.Request, erro
 // LimitBody wraps next so the request body is capped at n bytes. Any read
 // past the limit produces an *http.MaxBytesError to the handler, which the
 // handler is expected to surface as a 4xx. Defence in depth for an MCP
-// endpoint: the SDK validates its protocol payloads but does not bound total
-// bytes.
+// endpoint: the host's own cap, beside the SDK transport's
+// MaxRequestBodyBytes (4 MiB by default).
 func LimitBody(n int64, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, n)
