@@ -31,8 +31,9 @@ type Route struct {
 }
 
 // HTTPOptions configure Handler. A ResponseWriter wrapper in any hook must
-// implement Unwrap() http.ResponseWriter, so the write deadline reaches the
-// connection.
+// implement Unwrap() http.ResponseWriter, returning the next writer of a
+// finite chain that ends at the server's writer, so the write deadline and
+// the body caps' connection close reach the connection.
 type HTTPOptions struct {
 	// Mux holds the application's routes; Handler adds the MCP routes and
 	// /metrics (nil starts an empty one). A method or host pattern for a route
@@ -50,11 +51,13 @@ type HTTPOptions struct {
 	// bucket per subject across routes. Required with a Protected route.
 	Limiter *httpguard.SubjectLimiter
 	Subject httpguard.SubjectKey
-	// BodyBytes caps each MCP request body and WriteDeadline replaces the
-	// server's write timeout on MCP routes; both are required. A route to an
-	// endpoint with a task tool needs a cap of at least 8 KiB. Set the
-	// deadline above the platform's request timeout.
-	BodyBytes     int64
+	// BodyBytes caps the MCP request body after BeforeMux and BeforeGuards
+	// and before authentication. The transport applies go-sdk's 4 MiB cap
+	// to the body passed on by AfterLimit. BodyBytes must be positive and
+	// at least 8 KiB on routes to endpoints with a task tool.
+	BodyBytes int64
+	// WriteDeadline replaces the server's write timeout on MCP routes.
+	// It is required. Set it above the platform's request timeout.
 	WriteDeadline time.Duration
 	// Guard observations; each may be nil.
 	OnPanic               func(r *http.Request, panicValue any, stack []byte)
@@ -65,11 +68,12 @@ type HTTPOptions struct {
 // Handler seals the builder and returns the application's HTTP handler. In
 // execution order: Recover, SecurityHeaders, BeforeMux, Mux; each MCP route
 // runs BeforeGuards, StreamWriteDeadline, LimitBody, the endpoint's Access
-// wrapper, the shared subject limiter (Protected routes), AfterLimit, request
-// observation (with Observer.Request) and the stateless JSON-response
-// transport, which sees the configured route path in a private context value
-// and, on a task endpoint's route, a copy of the capped body as it reads it
-// and a writer that answers -32020 with HTTP 400.
+// wrapper, the shared subject limiter (Protected routes), AfterLimit,
+// LimitBody at go-sdk's 4 MiB, request observation (with Observer.Request)
+// and the stateless JSON-response transport, which sees the configured route
+// path in a private context value and, on a task endpoint's route, a copy of
+// the capped body as it reads it and a writer that answers -32020 with HTTP
+// 400.
 // An error before sealing (a refused option, a route conflict or a body cap
 // below 8 KiB for a task endpoint) leaves the builder open; discard Mux then.
 func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
@@ -105,8 +109,8 @@ func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 		// responses never carry them, and the only stream, the
 		// subscriptions/listen answer, closes at once; pinning it keeps that
 		// contract independent of the SDK's default (30 s since v1.9.0).
-		// MaxRequestBodyBytes stays zero, go-sdk's default; withExchange
-		// repeats that limit on task routes.
+		// MaxRequestBodyBytes stays zero, go-sdk's default, which the
+		// transport cap below repeats.
 		transport := &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, StreamKeepAlive: -1}
 		report := b.observer.Request
 		if report != nil {
@@ -116,7 +120,12 @@ func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 		if report != nil {
 			h = observeUndispatched(ep.name, report, h)
 		}
-		h = withExchange(ep, h)
+		// go-sdk bounds the body with the writer it receives, which a hook or
+		// the task route may wrap, and http.MaxBytesReader closes the
+		// connection only through the writer it holds. So the same limit is
+		// set first on the body as the hooks pass it on, with the innermost
+		// writer, and go-sdk's reader only passes its error through.
+		h = httpguard.LimitBody(mcp.DefaultMaxRequestBodyBytes, withExchange(ep, h))
 		// The configured route, inside every hook: approval binds it (ADR
 		// 0005).
 		h = withRoute(r.Path, h)

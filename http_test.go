@@ -1,6 +1,7 @@
 package mcpkit
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -204,6 +205,122 @@ func TestHandlerComposition(t *testing.T) {
 	}
 	if rec := do("GET", "/metrics", "", peer); rec.Code != 200 || rec.Body.String() != "metrics" || !slices.Equal(trace, []string{"mux"}) {
 		t.Errorf("public /metrics: %d %q", rec.Code, rec.Body)
+	}
+}
+
+// hookWriter is a hook's transparent writer wrapper; it marks each response
+// written through it.
+type hookWriter struct{ http.ResponseWriter }
+
+func (w hookWriter) WriteHeader(code int) {
+	w.Header().Set("X-Hook", "1")
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w hookWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// postTooLarge posts body with header to /mcp on a real HTTP/1.1 server
+// running h, waits for the handler, and fails unless the answer is a 413 that
+// closes the connection. It returns the answer's header.
+func postTooLarge(t *testing.T, h http.Handler, body []byte, header http.Header) http.Header {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/mcp", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	for k, v := range header {
+		req.Header[k] = v
+	}
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	srv.Close() // waits for the handler
+	if resp.StatusCode != http.StatusRequestEntityTooLarge || resp.Proto != "HTTP/1.1" || !resp.Close {
+		t.Errorf("%d bytes: %s %d, close %v", len(body), resp.Proto, resp.StatusCode, resp.Close)
+	}
+	return resp.Header
+}
+
+// TestOversizedBody: a body over the configured cap or go-sdk's transport
+// limit answers 413 through every hook, is never dispatched and closes the
+// HTTP/1.1 connection, whichever hook wraps the writer.
+func TestOversizedBody(t *testing.T) {
+	wrap := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { next.ServeHTTP(hookWriter{w}, r) })
+	}
+	open := PublicReadOnly("open data")
+	const call = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	for _, hook := range []struct {
+		name   string
+		access Access
+		set    func(*HTTPOptions)
+	}{
+		{"none", open, nil},
+		{"BeforeMux", open, func(o *HTTPOptions) { o.BeforeMux = wrap }},
+		{"BeforeGuards", open, func(o *HTTPOptions) { o.Routes[0].BeforeGuards = wrap }},
+		{"BeforeMux+BeforeGuards", open, func(o *HTTPOptions) {
+			o.BeforeMux = wrap
+			o.Routes[0].BeforeGuards = wrap
+		}},
+		{"Protected", Protected(wrap, "staff"), nil},
+		{"AfterLimit", open, func(o *HTTPOptions) { o.Routes[0].AfterLimit = wrap }},
+	} {
+		for _, limit := range []struct {
+			name string
+			cap  int64
+			size int
+		}{{"BodyBytes", 8 << 10, 8<<10 + 1}, {"go-sdk", 8 << 20, mcp.DefaultMaxRequestBodyBytes + 1}} {
+			t.Run(hook.name+"/"+limit.name, func(t *testing.T) {
+				t.Parallel() // each closed connection waits 500 ms in net/http
+				var events int
+				b := New(Options{Observer: Observer{Request: func(context.Context, RequestSummary) { events++ }}})
+				ep, err := b.Endpoint("e", EndpointOptions{Implementation: mcp.Implementation{Name: "e"}, Access: hook.access, Instructions: instructions(t)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				opts := HTTPOptions{Routes: []Route{{Path: "/mcp", Endpoint: ep}}, Limiter: httpguard.NewSubjectLimiter(rate.Inf, 1, time.Minute),
+					Subject: func(context.Context) (string, bool) { return "s", true }, BodyBytes: limit.cap, WriteDeadline: time.Minute}
+				if hook.set != nil {
+					hook.set(&opts)
+				}
+				h, err := b.Handler(opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := postTooLarge(t, h, []byte(strings.Repeat(" ", limit.size-len(call))+call), nil)
+				if events != 0 || (got.Get("X-Hook") != "") != (hook.name != "none") {
+					t.Errorf("%d events, X-Hook %q", events, got.Get("X-Hook"))
+				}
+			})
+		}
+	}
+}
+
+// TestHookReadsWholeBody: with BodyBytes above go-sdk's 4 MiB limit, a hook
+// after authentication reads a body past that limit whole.
+func TestHookReadsWholeBody(t *testing.T) {
+	var n int64
+	var readErr error
+	read := func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { n, readErr = io.Copy(io.Discard, r.Body) })
+	}
+	b := New(Options{})
+	ep, err := b.Endpoint("e", EndpointOptions{Implementation: mcp.Implementation{Name: "e"}, Access: PublicReadOnly("open data"), Instructions: instructions(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := b.Handler(HTTPOptions{Routes: []Route{{Path: "/mcp", Endpoint: ep, AfterLimit: read}}, BodyBytes: 8 << 20, WriteDeadline: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(make([]byte, mcp.DefaultMaxRequestBodyBytes+1))))
+	if n != mcp.DefaultMaxRequestBodyBytes+1 || readErr != nil {
+		t.Errorf("the hook read %d bytes, %v; want %d", n, readErr, mcp.DefaultMaxRequestBodyBytes+1)
 	}
 }
 

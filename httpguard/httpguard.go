@@ -244,9 +244,26 @@ func StreamWriteDeadline(d time.Duration, onUnsupported func(*http.Request, erro
 // handler is expected to surface as a 4xx. Defence in depth for an MCP
 // endpoint: the host's own cap, beside the SDK transport's
 // MaxRequestBodyBytes (4 MiB by default).
+//
+// http.MaxBytesReader closes an HTTP/1.1 connection after an oversized body
+// only through the writer it holds, so the cap holds the innermost writer,
+// found through Unwrap() http.ResponseWriter; next still gets the writer
+// LimitBody received.
 func LimitBody(n int64, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, n)
+		r.Body = http.MaxBytesReader(innermost(w), r.Body, n)
 		next.ServeHTTP(w, r)
 	})
+}
+
+// innermost follows Unwrap() http.ResponseWriter, as http.ResponseController
+// does.
+func innermost(w http.ResponseWriter) http.ResponseWriter {
+	for {
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return w
+		}
+		w = u.Unwrap()
+	}
 }
