@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.1](https://github.com/entur/go-mcpkit/compare/v0.11.0...v0.11.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **httpguard:** keep Connection: close after an oversized body behind wrapped writers ([#53](https://github.com/entur/go-mcpkit/issues/53)) ([d035d99](https://github.com/entur/go-mcpkit/commit/d035d992f5a6f3bdd1f660e53cd0e68f5d17e2f9))
+
 ## [0.11.0](https://github.com/entur/go-mcpkit/compare/v0.10.0...v0.11.0) (2026-12-21)
 
 
