@@ -553,7 +553,15 @@ func TestProjectedReadTool(t *testing.T) {
 }
 
 func TestCatalogFilter(t *testing.T) {
-	f := CatalogFilter{Visible: func(_ context.Context, name string) bool { return name != "hidden" }, CursorError: "no cursors", IncompletePageError: "incomplete"}
+	var checks int
+	f := CatalogFilter{
+		Visible: func(_ context.Context, name string) bool {
+			checks++
+			return name != "hidden"
+		},
+		CursorError:         "no cursors",
+		IncompletePageError: "incomplete",
+	}
 	for _, bad := range []CatalogFilter{{CursorError: "c", IncompletePageError: "p"}, {Visible: f.Visible, IncompletePageError: "p"}, {Visible: f.Visible, CursorError: "c"}} {
 		if err := endpoint(t, New(Options{}), ProfileDefault, nil).UseCatalogFilter(bad); err == nil {
 			t.Errorf("filter %+v admitted", bad)
@@ -581,6 +589,10 @@ func TestCatalogFilter(t *testing.T) {
 	list, err := cs.ListTools(context.Background(), nil)
 	if err != nil || len(list.Tools) != 2 || list.Tools[0].Name != "alpha" || list.Tools[1].Name != "zeta" || list.CacheScope != "private" {
 		t.Errorf("filtered list = %+v, %v", list, err)
+	}
+	before := checks
+	if res := call(t, cs, "hidden", in{Text: "hi"}); res.IsError || checks != before {
+		t.Errorf("call to unlisted tool: isError=%t, visibility checks=%d, want false and 0", res.IsError, checks-before)
 	}
 	var rpc *jsonrpc.Error
 	if _, err := cs.ListTools(context.Background(), &mcp.ListToolsParams{Cursor: "c"}); !errors.As(err, &rpc) || rpc.Code != jsonrpc.CodeInvalidParams || rpc.Message != "no cursors" {

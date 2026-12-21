@@ -10,9 +10,9 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// CatalogFilter narrows tools/list per caller while keeping the catalog one
-// complete page. Hiding a tool is not authorization: a hidden tool's calls
-// must still be refused by the tool itself.
+// CatalogFilter narrows tools/list per caller to one complete page.
+// Only tools/list consults Visible. A caller can still invoke an unlisted
+// tool by name. The server must enforce access restrictions on every call.
 type CatalogFilter struct {
 	// Visible reports whether the caller of ctx may see the named tool.
 	Visible func(ctx context.Context, tool string) bool
