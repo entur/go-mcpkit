@@ -1111,3 +1111,20 @@ func TestTaskListen(t *testing.T) {
 		t.Errorf("batch request events %q", got)
 	}
 }
+
+// TestTaskListenFirstID: in a body that repeats a listen's ID, the first
+// listen with that ID decides, as the SDK dispatches the first and refuses
+// the repeat.
+func TestTaskListenFirstID(t *testing.T) {
+	named := `{"jsonrpc":"2.0","id":12,"method":"subscriptions/listen","params":{"notifications":{"taskIds":["sample"]}}}`
+	empty := `{"jsonrpc":"2.0","id":12,"method":"subscriptions/listen","params":{"notifications":{}}}`
+	id, err := jsonrpc.MakeID(float64(12))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for body, want := range map[string]bool{"[" + named + "," + empty + "]": true, "[" + empty + "," + named + "]": false} {
+		if got := (&taskExchange{data: []byte(body)}).namesTaskIDs(id); got != want {
+			t.Errorf("%s: %v, want %v", body, got, want)
+		}
+	}
+}

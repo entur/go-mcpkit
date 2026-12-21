@@ -643,6 +643,11 @@ func (x *taskExchange) namesTaskIDs(id jsonrpc.ID) bool {
 			if err != nil || !ok || r.Method != "subscriptions/listen" {
 				continue
 			}
+			// The SDK dispatches the first call with an ID and refuses a
+			// repeat, so the first listen with an ID decides.
+			if _, seen := x.listens[r.ID]; seen {
+				continue
+			}
 			var params, notifications map[string]json.RawMessage
 			var ids []json.RawMessage
 			x.listens[r.ID] = json.Unmarshal(r.Params, &params) == nil && json.Unmarshal(params["notifications"], &notifications) == nil &&
