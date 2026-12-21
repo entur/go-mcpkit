@@ -386,7 +386,7 @@ func (ep *Endpoint) callTask(ctx context.Context, route, method string, req mcp.
 	if tr == nil {
 		return next(ctx, method, req)
 	}
-	ep.run(ctx, t.c, call, tr.raw, ep.begin(t.c, call), tr)
+	ep.run(ctx, t.c, call, tr.raw, tr)
 	return tr.res, tr.err
 }
 
@@ -429,10 +429,8 @@ func (ep *Endpoint) answerTask(ctx context.Context, route, method string, req mc
 	}
 	call := &mcp.CallToolRequest{Session: poll.Session, Extra: poll.Extra, ID: poll.ID,
 		Params: &mcp.CallToolParamsRaw{Meta: poll.Params.Meta, Name: h.tool.c.name, Arguments: h.raw}}
-	begin := ep.begin(h.tool.c, call)
-	begin.Poll = true
 	tr := &taskRun{tool: h.tool, handle: &h}
-	ep.run(context.WithValue(ctx, pollKey{}, h.selector), h.tool.c, call, h.raw, begin, tr)
+	ep.run(context.WithValue(ctx, pollKey{}, h.selector), h.tool.c, call, h.raw, tr)
 	return tr.res, tr.err
 }
 
@@ -500,9 +498,7 @@ func (tr *taskRun) choose(ep *Endpoint, o outcome) TaskStep {
 		TTLMs: int64(min(h.expires-h.issued, math.MaxInt64)), PollIntervalMs: t.poll.Milliseconds()}
 	switch {
 	case o.rec != nil, !o.started, errors.Is(o.err, ErrNoTaskObservation):
-	// From here, without a handler error, Pending ran and returned: a panic
-	// in it ended choose above.
-	case o.err != nil, !tr.pending && o.pack == nil:
+	case !tr.pending && o.pack == nil:
 		polled.Status = "completed"
 		polled.Result = &inlineResult{Content: o.res.Content, StructuredContent: o.res.StructuredContent, IsError: o.res.IsError}
 		tr.res = polled

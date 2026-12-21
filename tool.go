@@ -474,18 +474,8 @@ func (ep *Endpoint) handler(c *callee) mcp.ToolHandler {
 		if req != nil && req.Params != nil && len(req.Params.Arguments) > 0 {
 			raw = req.Params.Arguments
 		}
-		return ep.run(ctx, c, req, raw, ep.begin(c, req), nil), nil
+		return ep.run(ctx, c, req, raw, nil), nil
 	}
-}
-
-// begin describes req as it reaches the boundary.
-func (ep *Endpoint) begin(c *callee, req *mcp.CallToolRequest) Start {
-	begin := Start{Tool: c.name, Endpoint: ep.name, Package: c.info, ReadOnly: !c.write, HasInput: req != nil && req.Params != nil}
-	if begin.HasInput {
-		begin.InputBytes = len(req.Params.Arguments)
-		begin.Continuation = req.Params.RequestState != "" || req.Params.InputResponses != nil
-	}
-	return begin
 }
 
 // run is the one call boundary, for an ordinary call and a task run alike:
@@ -493,8 +483,14 @@ func (ep *Endpoint) begin(c *callee, req *mcp.CallToolRequest) Start {
 // once the answer is chosen, Completed. tr is nil on the ordinary path;
 // otherwise respond decides the task policy before packing and tr.answer
 // chooses the wire answer, which it keeps. run returns the run's own result.
-func (ep *Endpoint) run(ctx context.Context, c *callee, req *mcp.CallToolRequest, raw json.RawMessage, begin Start, tr *taskRun) (result *mcp.CallToolResult) {
+func (ep *Endpoint) run(ctx context.Context, c *callee, req *mcp.CallToolRequest, raw json.RawMessage, tr *taskRun) (result *mcp.CallToolResult) {
 	obs, issue := ep.b.observer, ep.b.eventID
+	begin := Start{Tool: c.name, Endpoint: ep.name, Package: c.info, ReadOnly: !c.write, HasInput: req != nil && req.Params != nil,
+		Poll: tr != nil && tr.handle != nil}
+	if begin.HasInput {
+		begin.InputBytes = len(req.Params.Arguments)
+		begin.Continuation = req.Params.RequestState != "" || req.Params.InputResponses != nil
+	}
 	start := time.Now()
 	if obs.Started != nil {
 		obs.Started(ctx, begin)

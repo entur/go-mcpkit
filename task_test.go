@@ -2,6 +2,7 @@ package mcpkit
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -118,21 +119,6 @@ type taskFixture struct {
 func newTaskFixture(t *testing.T, cfg taskConfig) *taskFixture {
 	t.Helper()
 	f := &taskFixture{t: t, state: map[string]string{}}
-	if cfg.audience == "" {
-		cfg.audience = "test-audience"
-	}
-	if cfg.secret == 0 {
-		cfg.secret = 1
-	}
-	if cfg.endpoint == "" {
-		cfg.endpoint = "tasks"
-	}
-	if cfg.routes == nil {
-		cfg.routes = []string{"/mcp"}
-	}
-	if cfg.ttl == 0 {
-		cfg.ttl = time.Hour
-	}
 	note := func(add func()) { f.mu.Lock(); add(); f.mu.Unlock() }
 	b := New(Options{EventID: cfg.issue, Observer: Observer{
 		Started:    func(_ context.Context, s Start) { note(func() { f.start = append(f.start, s) }) },
@@ -148,10 +134,10 @@ func newTaskFixture(t *testing.T, cfg taskConfig) *taskFixture {
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), taskPrincipalKey{}, r.Header.Get("X-Principal"))))
 		})
 	}
-	keys := []TaskKey{{ID: "k1", Secret: bytes.Repeat([]byte{cfg.secret}, 32)}}
-	ep, err := b.Endpoint(cfg.endpoint, EndpointOptions{Implementation: mcp.Implementation{Name: "tasks", Version: "1"},
+	keys := []TaskKey{{ID: "k1", Secret: bytes.Repeat([]byte{cmp.Or(cfg.secret, 1)}, 32)}}
+	ep, err := b.Endpoint(or(cfg.endpoint, "tasks"), EndpointOptions{Implementation: mcp.Implementation{Name: "tasks", Version: "1"},
 		Access: Protected(auth, "staff"), Instructions: instructions(t), Profile: cfg.profile,
-		Tasks: &Tasks{Audience: cfg.audience, Keys: keys, Principal: func(ctx context.Context) (string, error) {
+		Tasks: &Tasks{Audience: or(cfg.audience, "test-audience"), Keys: keys, Principal: func(ctx context.Context) (string, error) {
 			switch p, _ := ctx.Value(taskPrincipalKey{}).(string); p {
 			case "panic":
 				panic("principal panic")
@@ -165,11 +151,11 @@ func newTaskFixture(t *testing.T, cfg taskConfig) *taskFixture {
 		t.Fatal(err)
 	}
 	keys[0].Secret[0] ^= 0xff // the endpoint keeps its own copy
-	task := &TaskPolicy[watchOut]{Pending: watchPending, PollInterval: 15 * time.Second, TTL: cfg.ttl}
+	task := &TaskPolicy[watchOut]{Pending: watchPending, PollInterval: 15 * time.Second, TTL: cmp.Or(cfg.ttl, time.Hour)}
 	tool := func(name string) *mcp.Tool {
 		return &mcp.Tool{Name: name, Title: "Watch", Description: "watches a job"}
 	}
-	fails := Failures{Fallback: failures.Fallback, Ordered: slices.Clone(failures.Ordered)}
+	fails := Failures{Fallback: failures.Fallback, Ordered: failures.Ordered}
 	switch {
 	case cfg.strict:
 		err = AddReadTool(ep, ReadTool[strictIn, watchOut]{Tool: tool("watch"), Output: policy, Failures: fails, Task: task,
@@ -188,7 +174,7 @@ func newTaskFixture(t *testing.T, cfg taskConfig) *taskFixture {
 	}
 	*task = TaskPolicy[watchOut]{} // the registration keeps its own copy
 	var routes []Route
-	for _, path := range cfg.routes {
+	for _, path := range or2(cfg.routes, []string{"/mcp"}) {
 		routes = append(routes, Route{Path: path, Endpoint: ep})
 	}
 	if f.h, err = b.Handler(HTTPOptions{Routes: routes, Limiter: httpguard.NewSubjectLimiter(rate.Inf, 1, time.Minute),
@@ -260,11 +246,7 @@ type taskReply struct {
 	status int
 	body   string
 	result map[string]json.RawMessage
-	err    *struct {
-		Code    int64           `json:"code"`
-		Message string          `json:"message"`
-		Data    json.RawMessage `json:"data"`
-	}
+	err    *jsonrpc.Error
 }
 
 func (f *taskFixture) do(c rpcCall) taskReply {
@@ -292,13 +274,10 @@ func serveRPC(t *testing.T, h http.Handler, c rpcCall) taskReply {
 	r := taskReply{status: rec.Code, body: strings.TrimSpace(rec.Body.String())}
 	var res struct {
 		Result map[string]json.RawMessage `json:"result"`
-		Error  json.RawMessage            `json:"error"`
+		Error  *jsonrpc.Error             `json:"error"`
 	}
 	if json.Unmarshal(rec.Body.Bytes(), &res) == nil {
-		r.result = res.Result
-		if res.Error != nil {
-			_ = json.Unmarshal(res.Error, &r.err)
-		}
+		r.result, r.err = res.Result, res.Error
 	}
 	return r
 }
@@ -789,16 +768,16 @@ func TestTaskWithoutOutcome(t *testing.T) {
 		name, state string
 		f           *taskFixture
 		refuse      bool
-		ran         bool
+		ran         int
 		packs, recs int
 	}{
-		{"no observation", "noobs", f, false, true, 0, 0},
-		{"another selector", "rerun", f, false, true, 0, 0},
-		{"a final result that does not pack", "largedone", f, false, true, 1, 0},
-		{"a run panic", "panic", f, false, true, 0, 1},
-		{"a panic in Pending", "pendpanic", f, false, true, 0, 1},
-		{"refused issuance", "running", f, true, false, 0, 0},
-		{"sealed input that no longer validates", "running", strict, false, false, 0, 0},
+		{"no observation", "noobs", f, false, 1, 0, 0},
+		{"another selector", "rerun", f, false, 1, 0, 0},
+		{"a final result that does not pack", "largedone", f, false, 1, 1, 0},
+		{"a run panic", "panic", f, false, 1, 0, 1},
+		{"a panic in Pending", "pendpanic", f, false, 1, 0, 1},
+		{"refused issuance", "running", f, true, 0, 0, 0},
+		{"sealed input that no longer validates", "running", strict, false, 0, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			refuse = tc.refuse
@@ -806,11 +785,7 @@ func TestTaskWithoutOutcome(t *testing.T) {
 			runs, starts, done := tc.f.counts()
 			packs, recs := len(tc.f.packs), len(tc.f.recs)
 			r := tc.f.task(methodTaskGet, id)
-			ran := 0
-			if tc.ran {
-				ran = 1
-			}
-			if n, s, d := tc.f.counts(); r.body != wantInternal || s != starts+1 || d != done+1 || n != runs+ran {
+			if n, s, d := tc.f.counts(); r.body != wantInternal || s != starts+1 || d != done+1 || n != runs+tc.ran {
 				t.Errorf("%s: %s; runs %d→%d, starts %d→%d, completions %d→%d", tc.state, r.body, runs, n, starts, s, done, d)
 			}
 			if d := tc.f.lastDone(); d.Task != TaskUnused || !d.HasOutput {
