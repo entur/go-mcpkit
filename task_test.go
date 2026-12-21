@@ -478,9 +478,6 @@ func TestTaskLifecycle(t *testing.T) {
 		str(r, "taskId") != id || str(r, "createdAt") != createdAt || string(r.result["ttlMs"]) != "3600000" || strings.Contains(r.body, "evt-") {
 		t.Errorf("working poll: %s", r.body)
 	}
-	if _, err := time.Parse(stampLayout, str(r, "lastUpdatedAt")); err != nil {
-		t.Errorf("lastUpdatedAt: %v", err)
-	}
 	if runs, _, _ := f.counts(); runs != 2 || f.runs[1] != (seenRun{id: int64(7), trace: "trace-1", meta: "meta-1", selector: "a1", poll: true}) ||
 		f.runs[0].poll {
 		t.Errorf("runs %+v", f.runs)
@@ -737,7 +734,7 @@ func TestTaskHandleBinding(t *testing.T) {
 
 		// The handle lives exactly its TTL.
 		time.Sleep(time.Hour - time.Millisecond)
-		if r := f.task(methodTaskGet, id); str(r, "status") != "working" {
+		if r := f.task(methodTaskGet, id); str(r, "status") != "working" || str(r, "lastUpdatedAt") != time.Now().UTC().Format(stampLayout) {
 			t.Errorf("before expiry: %s", r.body)
 		}
 		time.Sleep(time.Millisecond)
@@ -1079,6 +1076,9 @@ func TestTaskListen(t *testing.T) {
 	req.Header.Set("Mcp-Protocol-Version", "2025-03-26")
 	rec := httptest.NewRecorder()
 	f.h.ServeHTTP(rec, req)
+	if !rec.Flushed {
+		t.Error("the acknowledged listen was not flushed through the task route's writer")
+	}
 	answers := map[string]string{}
 	for line := range strings.Lines(rec.Body.String()) {
 		data, ok := strings.CutPrefix(strings.TrimSpace(line), "data: ")
