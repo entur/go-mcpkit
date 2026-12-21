@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.10.0](https://github.com/entur/go-mcpkit/compare/v0.9.0...v0.10.0) (2026-12-21)
+
+
+### ⚠ BREAKING CHANGES
+
+* consumers need Go 1.27.5 or later (with GOTOOLCHAIN=auto the go command fetches it).
+
+### Features
+
+* observe protocol requests and require Go 1.27.5 ([#48](https://github.com/entur/go-mcpkit/issues/48)) ([6b4b205](https://github.com/entur/go-mcpkit/commit/6b4b2057f37f8c5d4d991d2593b77da9c7217c1c))
+* require explicit approval for updates and recoverable deletions ([#46](https://github.com/entur/go-mcpkit/issues/46)) ([a9fdab9](https://github.com/entur/go-mcpkit/commit/a9fdab9c150ff727222a189b54f6d088879be52b))
+
 ## [0.9.0](https://github.com/entur/go-mcpkit/compare/v0.8.0...v0.9.0) (2026-12-07)
 
 
