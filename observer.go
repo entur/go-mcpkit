@@ -2,13 +2,21 @@ package mcpkit
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"strconv"
+	"sync/atomic"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// Observer receives tool events. Every field is optional. Callbacks are
-// trusted application code and must not panic: they run synchronously on the
-// call's goroutine, and a panicking Started skips the call's Completed. They
-// cannot change a call's outcome and see sizes and status, never arguments or
+// Observer receives tool and request events. Every field is optional.
+// Callbacks are trusted application code and must not panic: they run
+// synchronously on the call's goroutine (an undispatched HTTP call's on the
+// request's), and a panicking Started skips the call's Completed. They cannot
+// change a call's outcome and see sizes and status, never arguments or
 // results, except PackFailure.Err and Recovery, which can quote a result's
 // own encoding error or a panic value and are sensitive server-side data.
 type Observer struct {
@@ -29,6 +37,28 @@ type Observer struct {
 	// Commit), a handler or result packing panicked; the call then answers
 	// the effective fallback text.
 	Recovered func(context.Context, Recovery)
+	// Request fires once for each incoming JSON-RPC call (a request with an
+	// ID), tools/call included, whose dispatch returns, on HTTP or stdio, and
+	// once for a single HTTP call that ends without dispatch. It runs on the
+	// dispatch or the HTTP goroutine.
+	Request func(context.Context, RequestSummary)
+}
+
+// RequestSummary describes one incoming call. It reports what dispatch
+// returned, never what was delivered, and never carries the request ID,
+// params, a tool name, an error message or a result.
+type RequestSummary struct {
+	// Endpoint names the endpoint.
+	Endpoint string
+	// Method is one of the call methods the kit serves, or "unknown".
+	Method string
+	// Outcome is "result", "undispatched", one of the JSON-RPC error codes
+	// "-32700", "-32600", "-32601", "-32602" or "-32603", or "other_error".
+	Outcome string
+	// Duration runs from the SDK's summary of a single HTTP call, or from
+	// dispatch entry otherwise, to dispatch return or, for an undispatched
+	// call, the transport's return.
+	Duration time.Duration
 }
 
 // Start describes a call as it reaches the boundary.
@@ -101,4 +131,91 @@ type Recovery struct {
 	Tool  string
 	Value any
 	Stack []byte
+}
+
+// pendingCall is the call an HTTP request's summary announced (ADR 0009).
+type pendingCall struct {
+	method string
+	start  time.Time
+}
+
+// requestRecord holds the call of one HTTP request until dispatch or the
+// transport's return claims it; whichever takes it first reports it.
+type requestRecord struct{ call atomic.Pointer[pendingCall] }
+
+type requestRecordKey struct{}
+
+// observeRequests is the receiving middleware, outermost on the endpoint,
+// that reports every dispatched call. A request without a valid ID, a
+// notification say, passes through unreported and unclaimed.
+func (ep *Endpoint) observeRequests(next mcp.MethodHandler) mcp.MethodHandler {
+	report := ep.b.observer.Request
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		if !req.GetID().IsValid() {
+			return next(ctx, method, req)
+		}
+		start := time.Now()
+		if rec, ok := ctx.Value(requestRecordKey{}).(*requestRecord); ok {
+			if p := rec.call.Swap(nil); p != nil {
+				start = p.start
+			}
+		}
+		res, err := next(ctx, method, req)
+		report(ctx, RequestSummary{Endpoint: ep.name, Method: requestMethod(method), Outcome: requestOutcome(res, err), Duration: time.Since(start)})
+		return res, err
+	}
+}
+
+// recordCall is the transport's request summary: it records a single call
+// for dispatch to claim and never reports.
+func recordCall(ctx context.Context, s mcp.StreamableHTTPRequestSummary) {
+	if s.IsNotification || s.IsResponse || !s.RequestID.IsValid() {
+		return
+	}
+	if rec, ok := ctx.Value(requestRecordKey{}).(*requestRecord); ok {
+		rec.call.Store(&pendingCall{method: requestMethod(s.Method), start: time.Now()})
+	}
+}
+
+// observeUndispatched sits directly around the transport and, once it
+// returned normally, reports a summarised call that never reached dispatch.
+func observeUndispatched(endpoint string, report func(context.Context, RequestSummary), next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := new(requestRecord)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestRecordKey{}, rec)))
+		if p := rec.call.Swap(nil); p != nil {
+			report(r.Context(), RequestSummary{Endpoint: endpoint, Method: p.method, Outcome: "undispatched", Duration: time.Since(p.start)})
+		}
+	})
+}
+
+// requestMethod bounds a method to the calls the kit serves.
+func requestMethod(method string) string {
+	switch method {
+	case "initialize", "ping", "server/discover", "tools/list", "tools/call", "prompts/list", "prompts/get",
+		"resources/list", "resources/templates/list", "resources/read", "resources/subscribe",
+		"resources/unsubscribe", "completion/complete", "logging/setLevel", "subscriptions/listen":
+		return method
+	}
+	return "unknown"
+}
+
+// requestOutcome bounds what dispatch returned. The error comes first: the
+// SDK returns a typed nil result beside an unknown tool's error.
+func requestOutcome(res mcp.Result, err error) string {
+	if err == nil {
+		if res == nil {
+			return "-32603"
+		}
+		return "result"
+	}
+	var wire *jsonrpc.Error
+	if !errors.As(err, &wire) || wire == nil {
+		return "-32603"
+	}
+	switch wire.Code {
+	case jsonrpc.CodeParseError, jsonrpc.CodeInvalidRequest, jsonrpc.CodeMethodNotFound, jsonrpc.CodeInvalidParams, jsonrpc.CodeInternalError:
+		return strconv.FormatInt(wire.Code, 10)
+	}
+	return "other_error"
 }

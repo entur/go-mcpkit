@@ -335,6 +335,32 @@ func TestFailuresText(t *testing.T) {
 	}
 }
 
+// TestRequestObserverInMemory: without an HTTP record, dispatched calls are
+// reported from dispatch entry, once each.
+func TestRequestObserverInMemory(t *testing.T) {
+	var got []string
+	b := New(Options{Observer: Observer{Request: func(_ context.Context, s RequestSummary) {
+		if s.Duration < 0 {
+			t.Errorf("duration %v", s.Duration)
+		}
+		got = append(got, s.Endpoint+" "+s.Method+" "+s.Outcome)
+	}}})
+	ep := endpoint(t, b, ProfileDefault, nil)
+	if err := AddReadTool(ep, echo(new(int))); err != nil {
+		t.Fatal(err)
+	}
+	cs := connect(t, ep)
+	call(t, cs, "echo", in{Text: "a"})
+	if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "nope"}); err == nil {
+		t.Error("unknown tool answered")
+	}
+	// The client opens with server/discover.
+	want := []string{ep.name + " server/discover result", ep.name + " tools/call result", ep.name + " tools/call -32602"}
+	if !slices.Equal(got, want) {
+		t.Errorf("events %q, want %q", got, want)
+	}
+}
+
 // TestReadToolBoundary drives the typed front end over every outcome and
 // counts the observer's events: one start before the handler, exactly one
 // completion, a pack failure only where packing failed, and never a value

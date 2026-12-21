@@ -64,10 +64,11 @@ type HTTPOptions struct {
 // Handler seals the builder and returns the application's HTTP handler. In
 // execution order: Recover, SecurityHeaders, BeforeMux, Mux; each MCP route
 // runs BeforeGuards, StreamWriteDeadline, LimitBody, the endpoint's Access
-// wrapper, the shared subject limiter (Protected routes), AfterLimit and the
-// stateless JSON-response transport, which sees the configured route path in
-// a private context value. An error before sealing (a refused
-// option or route conflict) leaves the builder open; discard Mux then.
+// wrapper, the shared subject limiter (Protected routes), AfterLimit, request
+// observation (with Observer.Request) and the stateless JSON-response
+// transport, which sees the configured route path in a private context value.
+// An error before sealing (a refused option or route conflict) leaves the
+// builder open; discard Mux then.
 func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 	if opts.BodyBytes <= 0 || opts.WriteDeadline <= 0 {
 		return nil, errors.New("mcpkit: HTTP handler needs a positive body cap and write deadline")
@@ -101,9 +102,18 @@ func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 		// responses never carry them, and the only stream, the
 		// subscriptions/listen answer, closes at once; pinning it keeps that
 		// contract independent of the SDK's default (30 s since v1.9.0).
-		var h http.Handler = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return ep.server },
-			&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, StreamKeepAlive: -1})
-		// The configured route, innermost: approval binds it (ADR 0005).
+		transport := &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, StreamKeepAlive: -1}
+		report := b.observer.Request
+		if report != nil {
+			transport.OnRequestSummary = recordCall
+		}
+		var h http.Handler = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return ep.server }, transport)
+		// Request observation directly around the transport (ADR 0009).
+		if report != nil {
+			h = observeUndispatched(ep.name, report, h)
+		}
+		// The configured route, inside every hook: approval binds it (ADR
+		// 0005).
 		h = withRoute(r.Path, h)
 		if r.AfterLimit != nil {
 			h = r.AfterLimit(h)
