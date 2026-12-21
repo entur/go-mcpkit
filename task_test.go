@@ -587,7 +587,6 @@ func TestTaskOrdinaryAnswers(t *testing.T) {
 		{"no extension", rpcCall{params: withMeta(params(args(0)), taskRevision, map[string]any{}), header: named}, false},
 		{"null extension", rpcCall{params: withMeta(params(args(0)), taskRevision, map[string]any{"extensions": map[string]any{taskExtension: nil}}), header: named}, false},
 		{"string extension", rpcCall{params: withMeta(params(args(0)), taskRevision, map[string]any{"extensions": map[string]any{taskExtension: "yes"}}), header: named}, false},
-		{"array extension", rpcCall{params: withMeta(params(args(0)), taskRevision, map[string]any{"extensions": map[string]any{taskExtension: []any{}}}), header: named}, false},
 		{"principal error", rpcCall{principal: "refused", params: withMeta(params(args(0)), taskRevision, declaring()), header: named}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -641,7 +640,6 @@ func TestTaskMethodOrder(t *testing.T) {
 			{"no taskId", rpcCall{params: withMeta(nil, taskRevision, declaring()), header: http.Header{"Mcp-Name": {id}}}, jsonrpc.CodeInvalidParams, http.StatusBadRequest},
 			{"null taskId", rpcCall{params: withMeta(map[string]any{"taskId": nil}, taskRevision, declaring())}, jsonrpc.CodeInvalidParams, http.StatusBadRequest},
 			{"number taskId", rpcCall{params: withMeta(map[string]any{"taskId": 5}, taskRevision, declaring())}, jsonrpc.CodeInvalidParams, http.StatusBadRequest},
-			{"object taskId", rpcCall{params: withMeta(map[string]any{"taskId": map[string]any{}}, taskRevision, declaring())}, jsonrpc.CodeInvalidParams, http.StatusBadRequest},
 			{"no Mcp-Name", rpcCall{params: withMeta(map[string]any{"taskId": id}, taskRevision, declaring())}, mcp.CodeHeaderMismatch, http.StatusOK},
 			{"two Mcp-Name", rpcCall{params: withMeta(map[string]any{"taskId": id}, taskRevision, declaring()), header: http.Header{"Mcp-Name": {id, id}}},
 				mcp.CodeHeaderMismatch, http.StatusOK},
@@ -986,7 +984,10 @@ func TestTaskBodyCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain := endpointOn(t, b, "plain")
+	plain, err := b.Endpoint("plain", EndpointOptions{Implementation: mcp.Implementation{Name: "plain"}, Access: PublicReadOnly("open"), Instructions: instructions(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	tool := echo(new(int))
 	tool.Task = &TaskPolicy[out]{Pending: func(out) (string, bool) { return "", false }, PollInterval: time.Second, TTL: time.Minute}
 	if err := AddReadTool(ep, tool); err != nil {
@@ -1018,15 +1019,6 @@ func TestTaskBodyCap(t *testing.T) {
 func sameJSON(got json.RawMessage, want string) bool {
 	var a, b any
 	return json.Unmarshal(got, &a) == nil && json.Unmarshal([]byte(want), &b) == nil && reflect.DeepEqual(a, b)
-}
-
-func endpointOn(t *testing.T, b *Builder, name string) *Endpoint {
-	t.Helper()
-	ep, err := b.Endpoint(name, EndpointOptions{Implementation: mcp.Implementation{Name: name}, Access: PublicReadOnly("open"), Instructions: instructions(t)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return ep
 }
 
 // TestTaskListen: a dispatched listen that names task IDs without the

@@ -480,11 +480,9 @@ func (tr *taskRun) answer(ctx context.Context, ep *Endpoint, o outcome) TaskStep
 	return step
 }
 
-// choose maps the run to the answer of a creation candidate or a poll.
+// choose maps the run to the answer of a creation candidate or a poll; answer
+// discards it when Pending panicked.
 func (tr *taskRun) choose(ep *Endpoint, o outcome) TaskStep {
-	if tr.panicked != nil {
-		return TaskUnused
-	}
 	t, now := tr.tool, unixMilli(time.Now())
 	if tr.handle == nil {
 		if o.rec != nil || !tr.pending || len(tr.selector) > maxSelectorBytes {
