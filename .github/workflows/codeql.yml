@@ -48,7 +48,7 @@ jobs:
         with:
           go-version: stable
           cache: false
-      - uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
@@ -60,7 +60,7 @@ jobs:
       - if: matrix.language == 'go'
         name: Build
         run: go build ./...
-      - uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: /language:${{ matrix.language }}
 
@@ -80,4 +80,4 @@ jobs:
       packages: read
       pull-requests: write
       security-events: write
-    uses: entur/gha-security/.github/workflows/code-scan.yml@7394713c33c9be7a83918d04ac95544891301557 # v2.18.0
+    uses: entur/gha-security/.github/workflows/code-scan.yml@8cee9dda53d59d57b86483357f3ebc50d3ed99f3 # v2.19.0
