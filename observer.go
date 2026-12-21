@@ -27,7 +27,7 @@ type Observer struct {
 	// is issued and its input validated.
 	Started func(context.Context, Start)
 	// Completed fires exactly once per call that Started, after the final
-	// result is packed, a recovered panic included.
+	// result is packed and the answer chosen, a recovered panic included.
 	Completed func(context.Context, Completion)
 	// PackFailed fires when a result could not be packed into the envelope,
 	// or the issuer returned an invalid token.
@@ -35,7 +35,9 @@ type Observer struct {
 	// Recovered fires when the issuer, a write policy's or package's
 	// Authorize, an approval callback (Principal, TrustClient, Prepare,
 	// Commit), a handler or result packing panicked; the call then answers
-	// the effective fallback text.
+	// the effective fallback text. It also fires for a panic in task
+	// processing (ADR 0007), which answers a JSON-RPC internal error; Tool is
+	// then empty when no tool is known yet.
 	Recovered func(context.Context, Recovery)
 	// Request fires once for each incoming JSON-RPC call (a request with an
 	// ID), tools/call included, whose dispatch returns, on HTTP or stdio, and
@@ -54,7 +56,8 @@ type RequestSummary struct {
 	// Method is one of the call methods the kit serves, or "unknown".
 	Method string
 	// Outcome is "result", "undispatched", one of the JSON-RPC error codes
-	// "-32700", "-32600", "-32601", "-32602" or "-32603", or "other_error".
+	// "-32700", "-32600", "-32601", "-32602", "-32603", "-32020" or
+	// "-32021", or "other_error".
 	Outcome string
 	// Duration runs from the SDK's summary of a single HTTP call, or from
 	// dispatch entry otherwise, to dispatch return or, for an undispatched
@@ -78,6 +81,9 @@ type Start struct {
 	// Continuation reports that the request carries requestState or
 	// inputResponses: unverified request shape, never approval.
 	Continuation bool
+	// Poll reports that the run answers tasks/get (ADR 0007); InputBytes is
+	// then the size of the sealed arguments.
+	Poll bool
 }
 
 // Completion describes a finished call.
@@ -114,7 +120,21 @@ type Completion struct {
 	// call redeemed, reported only once the challenge's outer tag verified;
 	// empty when that call had no token.
 	ApprovalOf string
+	// Task is how the answer used the run (ADR 0007). The sizes and flags
+	// above describe the run, also when the answer discards it.
+	Task TaskStep
 }
+
+// TaskStep is how a call's answer used its run.
+type TaskStep uint8
+
+const (
+	TaskNone      TaskStep = iota // an ordinary answer, the fallback included
+	TaskCreated                   // answered with a task
+	TaskWorking                   // a poll answered working
+	TaskCompleted                 // a poll answered with its result, a tool error included
+	TaskUnused                    // the answer used no part of the run
+)
 
 // PackFailure describes a result that could not be packed, or an invalid
 // issued token. Err is the cause. Marshal is never set: the envelope is
@@ -196,7 +216,8 @@ func requestMethod(method string) string {
 	switch method {
 	case "initialize", "ping", "server/discover", "tools/list", "tools/call", "prompts/list", "prompts/get",
 		"resources/list", "resources/templates/list", "resources/read", "resources/subscribe",
-		"resources/unsubscribe", "completion/complete", "logging/setLevel", "subscriptions/listen":
+		"resources/unsubscribe", "completion/complete", "logging/setLevel", "subscriptions/listen",
+		methodTaskGet, methodTaskCancel, methodTaskUpdate:
 		return method
 	}
 	return "unknown"
@@ -216,7 +237,8 @@ func requestOutcome(res mcp.Result, err error) string {
 		return "-32603"
 	}
 	switch wire.Code {
-	case jsonrpc.CodeParseError, jsonrpc.CodeInvalidRequest, jsonrpc.CodeMethodNotFound, jsonrpc.CodeInvalidParams, jsonrpc.CodeInternalError:
+	case jsonrpc.CodeParseError, jsonrpc.CodeInvalidRequest, jsonrpc.CodeMethodNotFound, jsonrpc.CodeInvalidParams, jsonrpc.CodeInternalError,
+		mcp.CodeHeaderMismatch, mcp.CodeMissingRequiredClientCapabilities:
 		return strconv.FormatInt(wire.Code, 10)
 	}
 	return "other_error"

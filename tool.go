@@ -30,9 +30,14 @@ type ReadTool[I, O any] struct {
 	// Handle runs only for input that validated and decoded into I. Its
 	// error selects a Failures text and is never rendered.
 	Handle func(context.Context, *mcp.CallToolRequest, I) (O, error)
+	// Task, when set, lets a call answer with a task while its observation
+	// is pending (ADR 0007). Only AddReadTool accepts it, on an endpoint with
+	// Tasks.
+	Task *TaskPolicy[O]
 }
 
-// AddReadTool registers t on ep.
+// AddReadTool registers t on ep. A tool with a task policy becomes eligible
+// for tasks only when its registration commits.
 func AddReadTool[I, O any](ep *Endpoint, t ReadTool[I, O]) error {
 	p, err := prepareRead(ep, t, nil)
 	if err != nil {
@@ -111,9 +116,23 @@ type effect struct {
 	approval   bool // a Prepare write
 }
 
-// prepareRead prepares t for ep; pk is nil for a direct tool.
+// prepareRead prepares t for ep; pk is nil for a direct tool, and Read
+// refuses a packaged tool with a task policy.
 func prepareRead[I, O any](ep *Endpoint, t ReadTool[I, O], pk *packaged) (*prepared, error) {
-	return prepareTyped(ep, t.Tool, effect{}, t.Output, t.Failures, t.Handle, pk)
+	p, err := prepareTyped(ep, t.Tool, effect{}, t.Output, t.Failures, t.Handle, pk)
+	if err != nil || t.Task == nil {
+		return p, err
+	}
+	policy := *t.Task
+	if err := ep.checkTaskTool(p.desc.Name, policy.Pending != nil, policy.PollInterval, policy.TTL); err != nil {
+		return nil, toolError(p.desc, err)
+	}
+	p.task = &taskTool{c: p.callee, poll: policy.PollInterval, ttl: policy.TTL,
+		pending: func(v any) (string, bool) {
+			out, _ := v.(O)
+			return policy.Pending(out)
+		}}
+	return p, nil
 }
 
 // prepareWrite prepares t for ep; pk is nil for a direct tool.
@@ -293,6 +312,7 @@ type prepared struct {
 	handler mcp.ToolHandler
 	callee  *callee
 	review  review
+	task    *taskTool // a direct read with a task policy
 }
 
 // hook gives the tool the test hook's result check for its final
@@ -434,6 +454,9 @@ func (ep *Endpoint) commit(pkg string, tools ...*prepared) error {
 		// would reach the client as text outside the failure catalog.
 		ep.server.AddTool(t.desc, t.handler)
 		records = append(records, &record{desc: t.desc, review: t.review, effect: t.effect})
+		if t.task != nil {
+			ep.eligible[t.desc.Name] = t.task
+		}
 	}
 	ep.publish(records)
 	if b.observer.Registered != nil {
@@ -444,54 +467,72 @@ func (ep *Endpoint) commit(pkg string, tools ...*prepared) error {
 	return nil
 }
 
-// handler builds a tool's call path.
+// handler builds a tool's ordinary call path: the SDK's adapter to run.
 func (ep *Endpoint) handler(c *callee) mcp.ToolHandler {
-	obs, issue := ep.b.observer, ep.b.eventID
-	return func(ctx context.Context, req *mcp.CallToolRequest) (result *mcp.CallToolResult, _ error) {
-		start := time.Now()
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		raw := json.RawMessage("{}")
-		begin := Start{Tool: c.name, Endpoint: ep.name, Package: c.info, ReadOnly: !c.write, HasInput: req != nil && req.Params != nil}
-		if begin.HasInput {
-			begin.InputBytes = len(req.Params.Arguments)
-			begin.Continuation = req.Params.RequestState != "" || req.Params.InputResponses != nil
-			if len(req.Params.Arguments) > 0 {
-				raw = req.Params.Arguments
-			}
+		if req != nil && req.Params != nil && len(req.Params.Arguments) > 0 {
+			raw = req.Params.Arguments
 		}
-		if obs.Started != nil {
-			obs.Started(ctx, begin)
-		}
-		var o outcome
-		if obs.Completed != nil {
-			defer func() {
-				done := Completion{Tool: c.name, Endpoint: ep.name, Package: c.info, ReadOnly: !c.write, EventID: o.token,
-					Duration: time.Since(start), HasOutput: result != nil, Approval: o.step, HandlerStarted: o.started,
-					ApprovalOf: o.approvalOf}
-				if result != nil {
-					done.IsError = result.IsError
-					// A challenge has no content: it is a control result.
-					if len(result.Content) > 0 {
-						if text, ok := result.Content[0].(*mcp.TextContent); ok {
-							done.OutputBytes = len(text.Text)
-						}
+		return ep.run(ctx, c, req, raw, ep.begin(c, req), nil), nil
+	}
+}
+
+// begin describes req as it reaches the boundary.
+func (ep *Endpoint) begin(c *callee, req *mcp.CallToolRequest) Start {
+	begin := Start{Tool: c.name, Endpoint: ep.name, Package: c.info, ReadOnly: !c.write, HasInput: req != nil && req.Params != nil}
+	if begin.HasInput {
+		begin.InputBytes = len(req.Params.Arguments)
+		begin.Continuation = req.Params.RequestState != "" || req.Params.InputResponses != nil
+	}
+	return begin
+}
+
+// run is the one call boundary, for an ordinary call and a task run alike:
+// Started, the recovered respond, PackFailed, Recovered, the test hook and,
+// once the answer is chosen, Completed. tr is nil on the ordinary path;
+// otherwise respond decides the task policy before packing and tr.answer
+// chooses the wire answer, which it keeps. run returns the run's own result.
+func (ep *Endpoint) run(ctx context.Context, c *callee, req *mcp.CallToolRequest, raw json.RawMessage, begin Start, tr *taskRun) (result *mcp.CallToolResult) {
+	obs, issue := ep.b.observer, ep.b.eventID
+	start := time.Now()
+	if obs.Started != nil {
+		obs.Started(ctx, begin)
+	}
+	var o outcome
+	var step TaskStep
+	if obs.Completed != nil {
+		defer func() {
+			done := Completion{Tool: c.name, Endpoint: ep.name, Package: c.info, ReadOnly: !c.write, EventID: o.token,
+				Duration: time.Since(start), HasOutput: result != nil, Approval: o.step, HandlerStarted: o.started,
+				ApprovalOf: o.approvalOf, Task: step}
+			if result != nil {
+				done.IsError = result.IsError
+				// A challenge has no content: it is a control result.
+				if len(result.Content) > 0 {
+					if text, ok := result.Content[0].(*mcp.TextContent); ok {
+						done.OutputBytes = len(text.Text)
 					}
 				}
-				obs.Completed(ctx, done)
-			}()
-		}
-		o = c.respond(ctx, req, raw, begin, issue)
-		result = o.res
-		if o.pack != nil && obs.PackFailed != nil {
-			obs.PackFailed(ctx, *o.pack)
-		}
-		if o.rec != nil && obs.Recovered != nil {
-			obs.Recovered(ctx, *o.rec)
-		}
-		if c.check != nil && result.StructuredContent != nil {
-			c.check(result.StructuredContent.(json.RawMessage))
-		}
-		return result, nil
+			}
+			obs.Completed(ctx, done)
+		}()
 	}
+	o = c.respond(ctx, req, raw, begin, issue, tr)
+	result = o.res
+	if o.pack != nil && obs.PackFailed != nil {
+		obs.PackFailed(ctx, *o.pack)
+	}
+	if o.rec != nil && obs.Recovered != nil {
+		obs.Recovered(ctx, *o.rec)
+	}
+	if c.check != nil && result.StructuredContent != nil {
+		c.check(result.StructuredContent.(json.RawMessage))
+	}
+	if tr != nil {
+		step = tr.answer(ctx, ep, o)
+	}
+	return result
 }
 
 // outcome is one call's result, its accepted token, what the observers
@@ -504,6 +545,7 @@ type outcome struct {
 	step       ApprovalStep
 	started    bool   // module code that may have effects was entered
 	approvalOf string // the redeemed challenge's token, once authenticated
+	err        error  // the handler's error, once it returned one
 }
 
 // respond issues the call's token, authorizes, validates, invokes and packs
@@ -514,10 +556,11 @@ type outcome struct {
 // handlers on its own goroutine, where no HTTP recovery reaches, so an
 // unrecovered panic would end the process. The recovery keeps the approval
 // step and whether module code was entered. Observers and the test hook run
-// outside, in the handler, so their panics are not recovered. An accepted
+// outside, in run, so their panics are not recovered. An accepted
 // token is returned and suffixed to every literal failure after it, a
-// recovered panic included.
-func (c *callee) respond(ctx context.Context, req *mcp.CallToolRequest, raw json.RawMessage, begin Start, issue func(context.Context, Start) (string, error)) (o outcome) {
+// recovered panic included. With tr, a successful handler's output is passed
+// to the task policy before it is packed.
+func (c *callee) respond(ctx context.Context, req *mcp.CallToolRequest, raw json.RawMessage, begin Start, issue func(context.Context, Start) (string, error), tr *taskRun) (o outcome) {
 	defer func() {
 		if v := recover(); v != nil {
 			o.res, o.pack = failure(c.failures.Fallback, o.token), nil
@@ -560,8 +603,11 @@ func (c *callee) respond(ctx context.Context, req *mcp.CallToolRequest, raw json
 	}
 	data, isError, err := c.invoke(ctx, req, raw, args, invalid, &o.started)
 	if err != nil {
-		o.res = failure(c.effectText(err), token)
+		o.res, o.err = failure(c.effectText(err), token), err
 		return o
+	}
+	if tr != nil {
+		tr.decide(data)
 	}
 	o.res, o.pack = c.packed(data, isError, token)
 	return o

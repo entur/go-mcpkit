@@ -104,6 +104,10 @@ type EndpointOptions struct {
 	// accepted only on a Protected endpoint and needs Authorize. Nil, the
 	// default, refuses every write, direct or packaged.
 	Writes *WritePolicy
+	// Tasks, when set, lets direct read tools with a task policy answer
+	// calls with tasks on the endpoint's HTTP routes (ADR 0007). It is
+	// accepted only on a Protected or PublicReadOnly endpoint.
+	Tasks *Tasks
 }
 
 // name is the profile's name in approval bindings and catalog renderings.
@@ -163,7 +167,11 @@ type Endpoint struct {
 	writes     func(context.Context, string) error // nil forbids writes
 	changes    map[string]WriteEffect
 	approval   *approvalPolicy // nil: no Prepare write
-	implBytes  int             // the encoded implementation
+	tasks      *taskPolicy     // nil: no task tool
+	// eligible holds the committed task tools by name. It changes only
+	// under the builder's lock before sealing, and is read without it after.
+	eligible  map[string]*taskTool
+	implBytes int // the encoded implementation
 	// catalog guards records, the committed tools in registration order. It
 	// is not the builder's lock, so Catalog can run inside Admit and
 	// Registered.
@@ -193,12 +201,15 @@ func (b *Builder) Endpoint(name string, opts EndpointOptions) (*Endpoint, error)
 	case opts.Writes != nil && opts.Access.kind != accessProtected:
 		return fail("writes are served only on a Protected endpoint")
 	}
+	tasks, err := freezeTasks(opts.Tasks, opts.Access.kind)
+	if err != nil {
+		return fail(err.Error())
+	}
 	var writes func(context.Context, string) error
 	var changes map[string]WriteEffect
 	var approval *approvalPolicy
 	if opts.Writes != nil {
 		writes = opts.Writes.Authorize
-		var err error
 		if changes, err = freezeChanges(opts.Writes.AllowedChanges); err != nil {
 			return fail(err.Error())
 		}
@@ -218,7 +229,6 @@ func (b *Builder) Endpoint(name string, opts EndpointOptions) (*Endpoint, error)
 	}
 	var co ContentOptions
 	if opts.Content != nil {
-		var err error
 		if co, err = contentOptions(opts.Content.ServerOptions(privateCacheScope)); err != nil {
 			return fail(err.Error())
 		}
@@ -244,7 +254,7 @@ func (b *Builder) Endpoint(name string, opts EndpointOptions) (*Endpoint, error)
 	}
 	ep := &Endpoint{b: b, name: name, access: opts.Access, profile: opts.Profile, schemaText: opts.SchemaText,
 		content: opts.Content, contentOpt: co, server: mcp.NewServer(&impl, so), writes: writes, approval: approval,
-		changes: changes, implBytes: len(implJSON)}
+		changes: changes, tasks: tasks, eligible: map[string]*taskTool{}, implBytes: len(implJSON)}
 	b.endpoints = append(b.endpoints, ep)
 	return ep, nil
 }
@@ -269,7 +279,8 @@ func (b *Builder) Posture() []EndpointPosture {
 	return out
 }
 
-// seal closes registration once and installs every endpoint's content.
+// seal closes registration once and installs every endpoint's content and,
+// where a task tool committed, the task methods and middleware.
 func (b *Builder) seal() error {
 	b.once.Do(func() {
 		b.mu.Lock()
@@ -278,6 +289,11 @@ func (b *Builder) seal() error {
 		b.mu.Unlock()
 		for _, ep := range endpoints {
 			if err := ep.install(); err != nil {
+				b.sealErr = fmt.Errorf("mcpkit: endpoint %q: %w", ep.name, err)
+				return
+			}
+			// After content, before request observation (ADR 0007).
+			if err := ep.installTasks(); err != nil {
 				b.sealErr = fmt.Errorf("mcpkit: endpoint %q: %w", ep.name, err)
 				return
 			}

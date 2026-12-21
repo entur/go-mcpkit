@@ -369,12 +369,12 @@ func TestRequestObserverInMemory(t *testing.T) {
 func TestRequestLabels(t *testing.T) {
 	for _, m := range []string{"initialize", "ping", "server/discover", "tools/list", "tools/call", "prompts/list", "prompts/get",
 		"resources/list", "resources/templates/list", "resources/read", "resources/subscribe", "resources/unsubscribe",
-		"completion/complete", "logging/setLevel", "subscriptions/listen"} {
+		"completion/complete", "logging/setLevel", "subscriptions/listen", "tasks/get", "tasks/cancel", "tasks/update"} {
 		if got := requestMethod(m); got != m {
 			t.Errorf("method %q: %q", m, got)
 		}
 	}
-	for _, m := range []string{"Tools/List", "", "tasks/get"} {
+	for _, m := range []string{"Tools/List", "", "Tasks/get", "tasks/list"} {
 		if got := requestMethod(m); got != "unknown" {
 			t.Errorf("method %q: %q, want unknown", m, got)
 		}
@@ -395,6 +395,9 @@ func TestRequestLabels(t *testing.T) {
 		{"-32601", nil, code(-32601), "-32601"},
 		{"-32602", nil, code(-32602), "-32602"},
 		{"-32603", nil, code(-32603), "-32603"},
+		{"-32020", nil, code(-32020), "-32020"},
+		{"-32021", nil, code(-32021), "-32021"},
+		{"-32022", nil, code(-32022), "other_error"},
 		{"code 0", nil, code(0), "other_error"},
 		{"large code", nil, code(98765432101234), "other_error"},
 		{"uncoded", nil, errors.New("x"), "-32603"},

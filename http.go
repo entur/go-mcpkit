@@ -51,7 +51,8 @@ type HTTPOptions struct {
 	Limiter *httpguard.SubjectLimiter
 	Subject httpguard.SubjectKey
 	// BodyBytes caps each MCP request body and WriteDeadline replaces the
-	// server's write timeout on MCP routes; both are required. Set the
+	// server's write timeout on MCP routes; both are required. A route to an
+	// endpoint with a task tool needs a cap of at least 8 KiB. Set the
 	// deadline above the platform's request timeout.
 	BodyBytes     int64
 	WriteDeadline time.Duration
@@ -66,9 +67,10 @@ type HTTPOptions struct {
 // runs BeforeGuards, StreamWriteDeadline, LimitBody, the endpoint's Access
 // wrapper, the shared subject limiter (Protected routes), AfterLimit, request
 // observation (with Observer.Request) and the stateless JSON-response
-// transport, which sees the configured route path in a private context value.
-// An error before sealing (a refused option or route conflict) leaves the
-// builder open; discard Mux then.
+// transport, which sees the configured route path in a private context value
+// and, on a task endpoint's route, a copy of the capped body as it reads it.
+// An error before sealing (a refused option, a route conflict or a body cap
+// below 8 KiB for a task endpoint) leaves the builder open; discard Mux then.
 func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 	if opts.BodyBytes <= 0 || opts.WriteDeadline <= 0 {
 		return nil, errors.New("mcpkit: HTTP handler needs a positive body cap and write deadline")
@@ -111,6 +113,7 @@ func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 		if report != nil {
 			h = observeUndispatched(ep.name, report, h)
 		}
+		h = copyBody(ep, h)
 		// The configured route, inside every hook: approval binds it (ADR
 		// 0005).
 		h = withRoute(r.Path, h)
@@ -128,6 +131,9 @@ func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 			return nil, err
 		}
 	}
+	if err := b.closeFor(opts); err != nil {
+		return nil, err
+	}
 	if err := b.seal(); err != nil {
 		return nil, err
 	}
@@ -136,6 +142,22 @@ func (b *Builder) Handler(opts HTTPOptions) (http.Handler, error) {
 		root = opts.BeforeMux(root)
 	}
 	return httpguard.Recover(opts.OnPanic, httpguard.SecurityHeaders(root)), nil
+}
+
+// closeFor checks the body cap against every routed endpoint with a task
+// tool and closes registration, under one hold of the builder's lock, so no
+// registration lands between the check and the close. A refusal leaves an
+// open builder open.
+func (b *Builder) closeFor(opts HTTPOptions) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, r := range opts.Routes {
+		if len(r.Endpoint.eligible) > 0 && opts.BodyBytes < minTaskBody {
+			return fmt.Errorf("mcpkit: route %q: an endpoint with a task tool needs a body cap of at least 8 KiB", r.Path)
+		}
+	}
+	b.sealed = true
+	return nil
 }
 
 type routeKey struct{}
