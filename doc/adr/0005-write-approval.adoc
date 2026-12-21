@@ -459,7 +459,7 @@ A host that sets `Approval`:
 === Tests
 
 All tests run on both profiles, on direct and packaged writes, over `Handler` with go-sdk v1.9.0, on the current
-toolchain and `GOTOOLCHAIN=go1.27.4`, with race, shuffle and 32-bit runs.
+toolchain and the Go floor in `go.mod`, with race, shuffle and 32-bit runs.
 
 1. **Registration.** Mode exclusivity; `Prepare` without `Approval`, and `Handle` on an `Approval` endpoint, are
    refused atomically; policy and key validation and deep copies; the three literal selections are required;
