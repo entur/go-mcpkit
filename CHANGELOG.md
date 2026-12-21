@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/entur/go-mcpkit/compare/v0.10.0...v0.11.0) (2026-12-21)
+
+
+### Features
+
+* answer read tool calls with tasks over HTTP ([#50](https://github.com/entur/go-mcpkit/issues/50)) ([34fb285](https://github.com/entur/go-mcpkit/commit/34fb285cd8d9f59eb54e1027311716953784fb68))
+
 ## [0.10.0](https://github.com/entur/go-mcpkit/compare/v0.9.0...v0.10.0) (2026-12-21)
 
 
